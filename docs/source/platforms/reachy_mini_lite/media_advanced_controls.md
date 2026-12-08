@@ -102,3 +102,23 @@ The same operations are also reachable over the daemon's REST API and
 WebRTC DataChannel — see the [Wireless page](../reachy_mini/media_advanced_controls.md#microphones-and-speakers)
 for `curl` and JS examples. On Lite the daemon endpoint is
 `http://localhost:8000` instead of `http://reachy-mini.local:8000`.
+
+## Holding the focus still
+
+The Lite's camera focuses by itself all the time, and its picture's
+magnification follows the lens by about a percent. That is as much, at the
+picture's edge, as a floor one metre under the camera moves when the head
+shifts by two centimetres: an application that measures something between two
+frames has to stop the lens first.
+
+```bash
+curl -X POST http://localhost:8000/api/camera/focus-hold     # the lens goes to its far position and stays
+curl -X DELETE http://localhost:8000/api/camera/focus-hold   # automatic focus again
+```
+
+While held, the lens stands where a room one to six metres away is sharp
+(`focus_hold_position` of the camera's specs). The daemon reaches the camera
+through V4L2 on Linux, DirectShow on Windows and USB Video Class requests on
+macOS; it answers 409 with the reason when it cannot. The wireless robot's
+camera has no automatic focus running, so both calls succeed there without
+changing anything.

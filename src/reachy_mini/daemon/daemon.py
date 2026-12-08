@@ -130,6 +130,30 @@ class Daemon:
             self._media_server.close()
             self._media_server = None
 
+    def hold_camera_focus(self) -> None:
+        """Stop the camera's lens until `release_camera_focus`.
+
+        Raises:
+            RuntimeError: The daemon has no camera, or cannot reach its focus.
+
+        """
+        with self._media_lifecycle_lock:
+            if self._media_server is None or self._media_released:
+                raise RuntimeError("The daemon has no camera")
+            self._media_server.hold_camera_focus()
+
+    def release_camera_focus(self) -> None:
+        """Let the camera focus by itself again.
+
+        Raises:
+            RuntimeError: The daemon has no camera, or cannot reach its focus.
+
+        """
+        with self._media_lifecycle_lock:
+            if self._media_server is None or self._media_released:
+                raise RuntimeError("The daemon has no camera")
+            self._media_server.release_camera_focus()
+
     @property
     def media_released(self) -> bool:
         """Whether media hardware has been released for direct access."""

@@ -584,6 +584,50 @@
         }
       }
     },
+    "/api/camera/focus-hold": {
+      "post": {
+        "summary": "Hold Camera Focus",
+        "description": "Stop the camera's lens until the hold is deleted.\n\nThe Reachy USB camera focuses by itself all the time, and the picture's\nmagnification follows its lens by about a percent: a client that compares\ntwo frames holds the focus for as long as it takes them. Answers 409 when\nthe daemon has no camera or cannot reach its focus.",
+        "operationId": "hold_camera_focus_api_camera_focus_hold_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Hold Camera Focus Api Camera Focus Hold Post"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Release Camera Focus",
+        "description": "Let the camera focus by itself again.",
+        "operationId": "release_camera_focus_api_camera_focus_hold_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Release Camera Focus Api Camera Focus Hold Delete"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/daemon/start": {
       "post": {
         "summary": "Start Daemon",
@@ -1739,6 +1783,143 @@
         }
       }
     },
+    "/api/motors/antenna-gains": {
+      "post": {
+        "summary": "Set Antenna Motor Gains",
+        "description": "Set independent antenna PID/feedforward gains and verify readback.",
+        "operationId": "set_antenna_motor_gains_api_motors_antenna_gains_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AntennaMotorGainsPair"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AntennaMotorGainsPair"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/motors/head-gains": {
+      "post": {
+        "summary": "Set Head Motor Gains",
+        "description": "Set the position gains of the six head motors and verify readback.\n\nOver `seconds` the gains go there in steps of even pull, so that a head standing\nshort of its pose glides to it rather than jumps.",
+        "operationId": "set_head_motor_gains_api_motors_head_gains_post",
+        "parameters": [
+          {
+            "name": "seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "default": 0.0,
+              "title": "Seconds"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeadMotorGains"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HeadMotorGains"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Reset Head Motor Gains",
+        "description": "Bring the configured position gains of the six head motors back.",
+        "operationId": "reset_head_motor_gains_api_motors_head_gains_delete",
+        "parameters": [
+          {
+            "name": "seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "default": 0.0,
+              "title": "Seconds"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Reset Head Motor Gains Api Motors Head Gains Delete"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/move/running": {
       "get": {
         "summary": "Get Running Moves",
@@ -2450,6 +2631,67 @@
   },
   "components": {
     "schemas": {
+      "AntennaMotorGains": {
+        "properties": {
+          "p": {
+            "type": "integer",
+            "maximum": 16383.0,
+            "minimum": 0.0,
+            "title": "P"
+          },
+          "i": {
+            "type": "integer",
+            "maximum": 16383.0,
+            "minimum": 0.0,
+            "title": "I",
+            "default": 0
+          },
+          "d": {
+            "type": "integer",
+            "maximum": 16383.0,
+            "minimum": 0.0,
+            "title": "D",
+            "default": 0
+          },
+          "ff1": {
+            "type": "integer",
+            "maximum": 16383.0,
+            "minimum": 0.0,
+            "title": "Ff1",
+            "default": 0
+          },
+          "ff2": {
+            "type": "integer",
+            "maximum": 16383.0,
+            "minimum": 0.0,
+            "title": "Ff2",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "p"
+        ],
+        "title": "AntennaMotorGains",
+        "description": "XL330 position-controller gains for one antenna motor."
+      },
+      "AntennaMotorGainsPair": {
+        "properties": {
+          "right": {
+            "$ref": "#/components/schemas/AntennaMotorGains"
+          },
+          "left": {
+            "$ref": "#/components/schemas/AntennaMotorGains"
+          }
+        },
+        "type": "object",
+        "required": [
+          "right",
+          "left"
+        ],
+        "title": "AntennaMotorGainsPair",
+        "description": "Independent right and left antenna motor gains."
+      },
       "AppInfo": {
         "properties": {
           "name": {
@@ -2644,7 +2886,14 @@
           },
           "values": {
             "items": {
-              "type": "number"
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                }
+              ]
             },
             "type": "array",
             "title": "Values"
@@ -3248,6 +3497,36 @@
         },
         "type": "object",
         "title": "HTTPValidationError"
+      },
+      "HeadMotorGains": {
+        "properties": {
+          "p": {
+            "type": "integer",
+            "maximum": 16383.0,
+            "minimum": 0.0,
+            "title": "P"
+          },
+          "i": {
+            "type": "integer",
+            "maximum": 16383.0,
+            "minimum": 0.0,
+            "title": "I",
+            "default": 0
+          },
+          "d": {
+            "type": "integer",
+            "maximum": 16383.0,
+            "minimum": 0.0,
+            "title": "D",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "p"
+        ],
+        "title": "HeadMotorGains",
+        "description": "XL330 position-controller gains shared by the six head motors."
       },
       "InterpolationTechnique": {
         "type": "string",

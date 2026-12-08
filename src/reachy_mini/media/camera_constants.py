@@ -26,7 +26,7 @@ Example usage:
 import logging
 from dataclasses import dataclass, field, fields
 from enum import Enum
-from typing import List
+from typing import ClassVar, List
 
 import numpy as np
 import numpy.typing as npt
@@ -121,6 +121,8 @@ class CameraSpecs:
             is initialized.
         vid (int): USB Vendor ID for identifying this camera model.
         pid (int): USB Product ID for identifying this camera model.
+        focus_hold_position (int | None): Where the lens stands while its focus
+            is held, in the camera's own focus units; None: where it stood.
         K (npt.NDArray[np.float64]): 3x3 camera intrinsic matrix containing focal
             lengths and principal point coordinates.
         D (npt.NDArray[np.float64]): 5-element array containing distortion coefficients
@@ -158,6 +160,7 @@ class CameraSpecs:
     default_resolution: CameraResolution = CameraResolution.R1280x720at30fps
     vid = 0
     pid = 0
+    focus_hold_position: ClassVar[int | None] = None
     K: npt.NDArray[np.float64] = field(default_factory=lambda: np.eye(3))
     D: npt.NDArray[np.float64] = field(default_factory=lambda: np.zeros((5,)))
 
@@ -209,6 +212,11 @@ class ReachyMiniLiteCamSpecs(CameraSpecs):
     default_resolution = CameraResolution.R1920x1080at60fps
     vid = 0x38FB
     pid = 0x1002
+    # Of the lens positions 0 to 1023, a room 1 to 6 m away is sharp at this one:
+    # the variance of a 480x270 frame's Laplacian was 1700 here against 240 at
+    # 300, 90 at 650 and under 130 at 0, 150, 850 and 1023 (one camera,
+    # 2026-12-08).
+    focus_hold_position: ClassVar[int | None] = 470
     # K = np.array(
     # [
     # [821.515, 0.0, 962.241],
@@ -247,6 +255,8 @@ class ReachyMiniWirelessCamSpecs(ReachyMiniLiteCamSpecs):
     """Reachy Mini Wireless camera specifications."""
 
     name = "wireless"
+    # A CSI camera: libcamera leaves its lens alone unless asked to focus.
+    focus_hold_position = None
     available_resolutions = [
         CameraResolution.R1280x720at30fps,  # Default for H264 Level 3.1 (Safari/WebKit)
         CameraResolution.R1920x1080at30fps,

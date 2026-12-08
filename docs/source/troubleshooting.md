@@ -149,6 +149,12 @@ This is normal wear over time. Follow the [Spherical Joints Maintenance guide](.
 <details>
 <summary><strong>Image is dark on the Lite version</strong></summary>
 
+The daemon enables the camera's auto-exposure priority itself once the camera
+streams, on Linux, Windows and macOS (`--no-camera-auto-exposure-priority`
+leaves the control alone): automatic exposure may then lower the frame rate
+to expose longer in a dim room. If its log says `Could not enable
+auto-exposure priority`, set it by hand as described below.
+
 **➡️ Quick Fix: Adjust Exposure Time in Camera Settings**
 
 To fix a dark image, enable auto-exposure or manually increase the exposure time using a camera control application. These applications provide an intuitive interface for adjusting exposure and other camera parameters.
