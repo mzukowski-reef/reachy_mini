@@ -85,6 +85,16 @@ class AntennaMotorGainsPair(BaseModel):
     left: AntennaMotorGains
 
 
+class HeadMotorGains(BaseModel):
+    """XL330 position-controller gains shared by the six head motors."""
+
+    model_config = ConfigDict(frozen=True)
+
+    p: MotorGainValue
+    i: MotorGainValue = 0
+    d: MotorGainValue = 0
+
+
 class AntennaMotionProfile(BaseModel):
     """Time-based position profile for one antenna motor.
 

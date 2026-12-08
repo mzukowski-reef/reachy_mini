@@ -44,6 +44,7 @@ from reachy_mini.io.protocol import (
     GetVolumeCmd,
     GotoSleepCmd,
     GotoTargetCmd,
+    HeadMotorGains,
     LogLineMsg,
     LogStreamErrorMsg,
     MockupSimBackendStatus,
@@ -1286,6 +1287,21 @@ class Backend:
         and readback verification.
         """
         self._antenna_motor_gains = (right, left)
+
+    def set_head_motor_gains(self, gains: HeadMotorGains, seconds: float = 0.0) -> None:
+        """Configure the position gains of the six head motors.
+
+        Simulation backends have no such gains and do nothing. The real
+        backend overrides this method with register writes and readback
+        verification.
+        """
+
+    def reset_head_motor_gains(self, seconds: float = 0.0) -> None:
+        """Bring the configured position gains of the six head motors back.
+
+        Simulation backends do nothing. The real backend writes the gains of
+        its hardware YAML and verifies their readback.
+        """
 
     def write_raw_packet(self, packet: bytes) -> bytes:
         """Write a raw packet to the motor controller and return the response.

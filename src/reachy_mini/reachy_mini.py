@@ -29,6 +29,7 @@ from reachy_mini.io.protocol import (
     DaemonStatus,
     FaceTarget,
     GotoTaskRequest,
+    HeadMotorGains,
     SetAntennasCmd,
     SetAutomaticBodyYawCmd,
     SetBodyYawCmd,
@@ -1028,6 +1029,69 @@ class ReachyMini:
                 f"Could not configure antenna motor gains: {exc}"
             ) from exc
         return AntennaMotorGainsPair.model_validate(response.json())
+
+    def set_head_motor_gains(
+        self,
+        gains: HeadMotorGains | Mapping[str, object],
+        *,
+        seconds: float = 0.0,
+        timeout: float = 5.0,
+    ) -> HeadMotorGains:
+        """Set and verify the position PID gains of the six head motors.
+
+        With the stock gains (P only) the head stops short of its pose under
+        its own weight; an integral gain takes it the rest of the way. The
+        gains are written to the motors' volatile XL330 RAM registers: a motor
+        power cycle or a daemon start brings the configured defaults back.
+
+        Args:
+            gains: Position P/I/D gains, the same for the six motors.
+            seconds: Time over which the gains go there in steps of even pull;
+                a head standing short of its pose then glides to it rather than
+                jumps.
+            timeout: HTTP request timeout in seconds, on top of `seconds`.
+
+        Returns:
+            The gains read back and verified by the daemon.
+
+        """
+        requested = HeadMotorGains.model_validate(gains)
+        try:
+            response = requests.post(
+                f"{self._daemon_http_url}/api/motors/head-gains",
+                params={"seconds": seconds},
+                json=requested.model_dump(),
+                timeout=seconds + timeout,
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise ConnectionError(
+                f"Could not configure head motor gains: {exc}"
+            ) from exc
+        return HeadMotorGains.model_validate(response.json())
+
+    def reset_head_motor_gains(
+        self, *, seconds: float = 0.0, timeout: float = 5.0
+    ) -> None:
+        """Bring the head motors' configured position gains back.
+
+        The daemon writes the gains of its hardware configuration to the six
+        head motors and verifies their readback: what a daemon start does.
+
+        Args:
+            seconds: Time over which the gains go back in steps of even pull.
+            timeout: HTTP request timeout in seconds, on top of `seconds`.
+
+        """
+        try:
+            response = requests.delete(
+                f"{self._daemon_http_url}/api/motors/head-gains",
+                params={"seconds": seconds},
+                timeout=seconds + timeout,
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise ConnectionError(f"Could not reset head motor gains: {exc}") from exc
 
     def set_target_body_yaw(self, body_yaw: float) -> None:
         """Set the target body yaw.
