@@ -8,6 +8,7 @@ It uses the `ReachyMiniMotorController` to communicate with the robot's motors.
 import logging
 import struct
 import time
+from collections.abc import Iterable
 from datetime import timedelta
 from multiprocessing import Event  # It seems to be more accurate than threading.Event
 from typing import Annotated, Any
@@ -21,6 +22,7 @@ from reachy_mini.io.protocol import (
     AntennaMotionProfile,
     AntennaMotorGains,
     AntennaProfileType,
+    HeadMotorGains,
     HeadPoseMsg,
     ImuDataMsg,
     JointPositionsMsg,
@@ -38,10 +40,23 @@ _DRIVE_MODE_ADDRESS = 10
 _TORQUE_ENABLE_ADDRESS = 64
 _POSITION_D_GAIN_ADDRESS = 80
 _FEEDFORWARD_2_ADDRESS = 88
+# The head motors' gains change in steps this far apart when given time.
+_HEAD_GAIN_STEP_S = 0.05
+
 _PROFILE_ACCELERATION_ADDRESS = 108
 _PROFILE_DURATION_ADDRESS = 112
 _GOAL_POSITION_ADDRESS = 116
 _TIME_BASED_PROFILE_BIT = 1 << 2
+
+
+def _proportional_between(was: int, wanted: int, share: float) -> int:
+    """Give the proportional gain `share` of the way from `was` to `wanted`.
+
+    Even in the gain's inverse (even in the gain when one of them is zero).
+    """
+    if was <= 0 or wanted <= 0:
+        return round(was + share * (wanted - was))
+    return round(1.0 / (1.0 / was + share * (1.0 / wanted - 1.0 / was)))
 
 
 class RobotBackend(Backend):
@@ -94,6 +109,7 @@ class RobotBackend(Backend):
         )
 
         self.name2id = self.c.get_motor_name_id()
+        self._hardware_config_filepath = hardware_config_filepath
         if hardware_config_filepath is not None:
             config = parse_yaml_config(hardware_config_filepath)
             self._apply_configured_motor_gains(config)
@@ -411,6 +427,80 @@ class RobotBackend(Backend):
             "Applied antenna motor gains: "
             f"right={right.model_dump()}, left={left.model_dump()}"
         )
+
+    def set_head_motor_gains(self, gains: HeadMotorGains, seconds: float = 0.0) -> None:
+        """Write and verify the position gains of the six head motors."""
+        self._write_head_motor_gains(
+            dict.fromkeys(self._head_motor_names(), gains), seconds
+        )
+        self.logger.info(f"Applied head motor gains: {gains.model_dump()}")
+
+    def reset_head_motor_gains(self, seconds: float = 0.0) -> None:
+        """Write and verify the head motors' gains of the hardware YAML."""
+        if self._hardware_config_filepath is None:
+            raise RuntimeError("No hardware configuration to take the gains from.")
+        config = parse_yaml_config(self._hardware_config_filepath)
+        configured: dict[str, HeadMotorGains] = {}
+        for name in self._head_motor_names():
+            pid = config.motors[name].pid
+            if pid is not None:
+                configured[name] = HeadMotorGains(p=pid[0], i=pid[1], d=pid[2])
+        self._write_head_motor_gains(configured, seconds)
+        self.logger.info("Head motor gains are the configured ones again.")
+
+    @staticmethod
+    def _head_motor_names() -> list[str]:
+        return [f"stewart_{index}" for index in range(1, 7)]
+
+    def _read_head_motor_gains(self, names: Iterable[str]) -> dict[str, HeadMotorGains]:
+        assert self.c is not None, "Motor controller not initialized or already closed."
+
+        observed: dict[str, HeadMotorGains] = {}
+        for name in names:
+            # A read is also a queue barrier for the writes before it.
+            data = bytes(
+                self.c.async_read_raw_bytes(
+                    self.name2id[name], _POSITION_D_GAIN_ADDRESS, 6
+                )
+            )
+            d, i, p = struct.unpack_from("<HHH", data, 0)
+            observed[name] = HeadMotorGains(p=p, i=i, d=d)
+        return observed
+
+    def _write_head_motor_gains(
+        self, gains: dict[str, HeadMotorGains], seconds: float
+    ) -> None:
+        """Take the motors to `gains` over `seconds`, in steps of even pull.
+
+        A head held short of its pose by soft motors jumps there when they
+        turn stiff at once, and drops back as suddenly: over a fraction of a
+        second it glides. How far short a loaded motor stands goes as one
+        over its proportional gain, so that gain's steps are even in its
+        inverse: even steps of the gain itself would take most of the way in
+        the first of them.
+        """
+        assert self.c is not None, "Motor controller not initialized or already closed."
+
+        steps = max(1, round(seconds / _HEAD_GAIN_STEP_S))
+        before = self._read_head_motor_gains(gains) if steps > 1 else {}
+        for step in range(1, steps + 1):
+            share = step / steps
+            for name, wanted in gains.items():
+                was = before.get(name, wanted)
+                self.c.async_write_pid_gains(
+                    self.name2id[name],
+                    _proportional_between(was.p, wanted.p, share),
+                    round(was.i + share * (wanted.i - was.i)),
+                    round(was.d + share * (wanted.d - was.d)),
+                )
+            if step < steps:
+                time.sleep(_HEAD_GAIN_STEP_S)
+
+        observed = self._read_head_motor_gains(gains)
+        if observed != gains:
+            raise RuntimeError(
+                f"Head gain readback mismatch: requested={gains}, observed={observed}"
+            )
 
     def _configure_antenna_time_profiles(self) -> None:
         """Enable XL330 time profiles and leave both antennas safely pinned."""

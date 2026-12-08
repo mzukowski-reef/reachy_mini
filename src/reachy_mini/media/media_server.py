@@ -22,7 +22,6 @@ Example usage::
     >>> # The server is now streaming and ready to accept client connections
 """
 
-import importlib
 import json
 import logging
 import os
@@ -49,6 +48,7 @@ from reachy_mini.media.camera_constants import (
     MujocoCameraSpecs,
     ReachyMiniLiteCamSpecs,
 )
+from reachy_mini.media.camera_controls import open_camera_controls
 from reachy_mini.media.camera_utils import intrinsics_for_size
 from reachy_mini.media.device_detection import get_audio_device, get_video_device
 from reachy_mini.media.gstreamer_utils import handle_default_bus_message
@@ -91,6 +91,10 @@ DEFAULT_PROCESSING_SIZE = (1280, 720)
 DEFAULT_PROCESSING_FRAMERATE = 15
 VALVE_DROP_MODE_TRANSFORM_TO_GAP = 2
 VIDEO_TEST_PATTERN_BLACK = 2
+# What the media server opens a camera by when nothing moves its lens: the
+# Raspberry Pi's CSI camera (libcamera focuses only when asked to) and the
+# simulated ones.
+_CAMERAS_WITH_A_STILL_LENS = ("imx708", "use_sim", "use_mockup_sim")
 
 # The Raspberry Pi's hardware H264 encoder (v4l2h264enc, bcm2835-codec) was
 # tuned at 5 Mbit/s for the 1280x720 stream. Fed smaller frames at that rate it
@@ -221,9 +225,9 @@ class GstMediaServer:
             sim_mode: Simulation mode. MUJOCO receives video via UDP,
                 MOCKUP uses autovideosrc, NONE detects a physical camera.
             video_ipc_enabled: Whether to expose raw local camera frames through IPC.
-            camera_auto_exposure_priority: On Windows, let automatic exposure
+            camera_auto_exposure_priority: On a USB camera, let automatic exposure
                 lower the frame rate in dim rooms after every camera start.
-                False leaves the control to Windows and other applications.
+                False leaves the control to the system and other applications.
 
         Raises:
             RuntimeError: If no camera is detected (unless in simulation mode)
@@ -1288,6 +1292,7 @@ class GstMediaServer:
         camsrc = Gst.ElementFactory.make("v4l2src")
         camsrc.set_property("device", device_path)
         camsrc.set_property("do-timestamp", True)
+        self._apply_camera_profile_once_streaming(camsrc, device_path)
 
         caps_mjpeg = Gst.Caps.from_string(
             f"image/jpeg,width={self.resolution[0]},"
@@ -1352,12 +1357,7 @@ class GstMediaServer:
         """
         camsrc = Gst.ElementFactory.make("mfvideosrc")
         camsrc.set_property("device-name", device_name)
-        if self._camera_auto_exposure_priority:
-            camsrc.get_static_pad("src").add_probe(
-                Gst.PadProbeType.BUFFER,
-                self._on_first_windows_camera_buffer,
-                device_name,
-            )
+        self._apply_camera_profile_once_streaming(camsrc, device_name)
 
         caps_mjpeg = Gst.Caps.from_string(
             f"image/jpeg,width={self.resolution[0]},"
@@ -1402,50 +1402,106 @@ class GstMediaServer:
             raise RuntimeError("Failed to create Windows video source elements")
         return elements
 
-    def _on_first_windows_camera_buffer(
+    def _apply_camera_profile_once_streaming(
+        self, camsrc: Gst.Element, camera: str
+    ) -> None:
+        """Have the camera profile applied at the camera's first buffer."""
+        if self._camera_auto_exposure_priority:
+            camsrc.get_static_pad("src").add_probe(
+                Gst.PadProbeType.BUFFER,
+                self._on_first_camera_buffer,
+                camera,
+            )
+
+    def _on_first_camera_buffer(
         self,
         pad: Gst.Pad,
         info: Gst.PadProbeInfo,
-        device_name: str,
+        camera: str,
     ) -> Gst.PadProbeReturn:
         """Apply the camera profile once the camera streams, off the streaming thread."""
         del pad, info
         Thread(
-            target=self._apply_windows_camera_profile,
-            args=(device_name,),
+            target=self._apply_camera_profile,
+            args=(camera,),
             name="camera-profile",
             daemon=True,
         ).start()
         return Gst.PadProbeReturn.REMOVE
 
-    def _apply_windows_camera_profile(self, device_name: str) -> None:
-        """Enable auto-exposure priority after Windows applied its camera defaults.
+    def _apply_camera_profile(self, camera: str) -> None:
+        """Enable auto-exposure priority once the camera streams.
 
-        Windows applies its stored per-user camera defaults whenever an
-        application starts the camera, so the first frame marks the earliest
-        point the setting sticks until the next camera start.
+        Without it automatic exposure keeps the frame rate and a dim room
+        comes out dark. Windows applies its stored per-user camera defaults
+        whenever an application starts the camera, and nothing sets the
+        control on macOS, so the first frame marks the earliest point the
+        setting sticks until the next camera start.
         """
         try:
-            # Windows-only module: type checkers on other platforms see no members.
-            controls = importlib.import_module(
-                "reachy_mini.media.camera_controls_windows"
-            )
-            reported = controls.set_auto_exposure_priority(device_name, True)
+            controls = open_camera_controls(camera, self.camera_specs)
+            try:
+                reported = controls.set_auto_exposure_priority(True)
+            finally:
+                controls.close()
         except Exception as exc:
             self._logger.warning(
                 "Could not enable auto-exposure priority on camera %r: %s",
-                device_name,
+                camera,
                 exc,
             )
             return
         if reported != 1:
             self._logger.warning(
                 "Camera %r reports auto-exposure priority %d after enabling it",
-                device_name,
+                camera,
                 reported,
             )
             return
-        self._logger.info("Enabled auto-exposure priority on camera %r", device_name)
+        self._logger.info("Enabled auto-exposure priority on camera %r", camera)
+
+    def hold_camera_focus(self) -> None:
+        """Stop the camera's lens until `release_camera_focus`.
+
+        The Reachy USB camera focuses by itself all the time, and its picture's
+        magnification follows the lens by about a percent: what is measured
+        between two frames needs the lens still. The lens goes to the camera
+        model's `focus_hold_position`, or stays where it stands when the model
+        names none. A camera nothing moves the lens of (the Raspberry Pi's CSI
+        camera, a simulated one) is left alone.
+
+        Raises:
+            RuntimeError: There is no camera, or its focus cannot be reached.
+
+        """
+        if not self._cam_path:
+            raise RuntimeError("No camera whose focus to hold")
+        if self._cam_path in _CAMERAS_WITH_A_STILL_LENS:
+            return
+        controls = open_camera_controls(self._cam_path, self.camera_specs)
+        try:
+            controls.hold_focus(self.camera_specs.focus_hold_position)
+        finally:
+            controls.close()
+        self._logger.info("Camera focus held")
+
+    def release_camera_focus(self) -> None:
+        """Let the camera focus by itself again after `hold_camera_focus`.
+
+        Raises:
+            RuntimeError: There is no camera, or its focus cannot be reached.
+
+        """
+        if not self._cam_path:
+            raise RuntimeError("No camera whose focus to release")
+        if self._cam_path in _CAMERAS_WITH_A_STILL_LENS:
+            return
+        controls = open_camera_controls(self._cam_path, self.camera_specs)
+        try:
+            controls.release_focus()
+        finally:
+            controls.close()
+        self._logger.info("Camera focus released")
 
     def _build_macos_source(self, device_index: str) -> list[Gst.Element]:
         """Build source chain for macOS AVFoundation camera.
@@ -1472,6 +1528,7 @@ class GstMediaServer:
             device_index = override
         camsrc = Gst.ElementFactory.make("avfvideosrc")
         camsrc.set_property("device-index", int(device_index))
+        self._apply_camera_profile_once_streaming(camsrc, device_index)
 
         caps_raw = Gst.Caps.from_string(
             f"video/x-raw,width={self.resolution[0]},"

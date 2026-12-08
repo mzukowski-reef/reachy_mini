@@ -1,10 +1,11 @@
-"""Set the Reachy camera's auto-exposure priority on Windows.
+"""Set the Reachy camera's auto-exposure priority and focus on Windows.
 
 Media Foundation's ``mfvideosrc`` exposes no camera controls, so this module
 opens a second, control-only DirectShow filter for the same camera and sends
-``KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY`` through ``IKsControl``. The
-Windows Camera Frame Server lets this sharing-mode handle change the control
-while the daemon streams.
+``KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY`` and
+``KSPROPERTY_CAMERACONTROL_FOCUS`` through ``IKsControl``. The Windows Camera
+Frame Server lets this sharing-mode handle change the controls while the daemon
+streams.
 
 Windows applies its stored per-user camera defaults whenever an application
 starts the camera, so the value has to be set again after every camera start.
@@ -16,8 +17,9 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from collections.abc import Callable
 from ctypes import POINTER, byref, c_long, c_ulong, c_ushort, c_void_p, c_wchar_p
-from typing import Any
+from typing import Any, TypeVar
 
 assert sys.platform == "win32"
 
@@ -27,10 +29,14 @@ _COINIT_APARTMENTTHREADED = 0x2
 _CLSCTX_INPROC_SERVER = 0x1
 _RPC_E_CHANGED_MODE = -2147417850
 _VT_BSTR = 8
+_FLAGS_AUTO = 0x1
 _FLAGS_MANUAL = 0x2
 _KSPROPERTY_TYPE_GET = 0x1
 _KSPROPERTY_TYPE_SET = 0x2
+_KSPROPERTY_CAMERACONTROL_FOCUS = 6
 _KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY = 19
+
+_T = TypeVar("_T")
 
 
 class GUID(ctypes.Structure):
@@ -226,13 +232,19 @@ def _find_filter(name: str) -> c_void_p:
     )
 
 
-def _camera_control(ks: c_void_p, property_id: int, flags: int, value: int = 0) -> int:
+def _camera_control(
+    ks: c_void_p,
+    property_id: int,
+    flags: int,
+    value: int = 0,
+    mode: int = _FLAGS_MANUAL,
+) -> int:
     request = KSPROPERTY_CAMERACONTROL_S()
     request.Property.Set = PROPSETID_VIDCAP_CAMERACONTROL
     request.Property.Id = property_id
     request.Property.Flags = flags
     request.Value = value
-    request.Flags = _FLAGS_MANUAL
+    request.Flags = mode
     returned = c_ulong()
     size = ctypes.sizeof(request)
     # IKsControl::KsProperty(property, length, data, data_length, returned)
@@ -251,11 +263,8 @@ def _camera_control(ks: c_void_p, property_id: int, flags: int, value: int = 0) 
     return int(request.Value)
 
 
-def set_auto_exposure_priority(device_name: str, enabled: bool) -> int:
-    """Allow (or forbid) automatic exposure to lower the frame rate.
-
-    Returns the value the camera reports after the write.
-    """
+def _with_camera(device_name: str, action: Callable[[c_void_p], _T]) -> _T:
+    """Run `action` on the camera's ``IKsControl``, on this thread's COM."""
     status = _ole32.CoInitializeEx(None, _COINIT_APARTMENTTHREADED)
     if status < 0 and status != _RPC_E_CHANGED_MODE:
         _check(status)
@@ -273,17 +282,7 @@ def set_auto_exposure_priority(device_name: str, enabled: bool) -> int:
                 )
             )
             try:
-                _camera_control(
-                    ks,
-                    _KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY,
-                    _KSPROPERTY_TYPE_SET,
-                    int(enabled),
-                )
-                return _camera_control(
-                    ks,
-                    _KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY,
-                    _KSPROPERTY_TYPE_GET,
-                )
+                return action(ks)
             finally:
                 _release(ks)
         finally:
@@ -291,3 +290,83 @@ def set_auto_exposure_priority(device_name: str, enabled: bool) -> int:
     finally:
         if status >= 0:
             _ole32.CoUninitialize()
+
+
+def set_auto_exposure_priority(device_name: str, enabled: bool) -> int:
+    """Allow (or forbid) automatic exposure to lower the frame rate.
+
+    Returns the value the camera reports after the write.
+    """
+
+    def write(ks: c_void_p) -> int:
+        _camera_control(
+            ks,
+            _KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY,
+            _KSPROPERTY_TYPE_SET,
+            int(enabled),
+        )
+        return _camera_control(
+            ks,
+            _KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY,
+            _KSPROPERTY_TYPE_GET,
+        )
+
+    return _with_camera(device_name, write)
+
+
+def hold_focus(device_name: str, position: int | None) -> None:
+    """Stop the lens: at `position`, or at the position the camera reports.
+
+    Windows turns automatic focus off only together with a position to hold.
+    """
+
+    def write(ks: c_void_p) -> None:
+        held = position
+        if held is None:
+            held = _camera_control(
+                ks, _KSPROPERTY_CAMERACONTROL_FOCUS, _KSPROPERTY_TYPE_GET
+            )
+        _camera_control(ks, _KSPROPERTY_CAMERACONTROL_FOCUS, _KSPROPERTY_TYPE_SET, held)
+
+    _with_camera(device_name, write)
+
+
+def release_focus(device_name: str) -> None:
+    """Let the camera focus by itself again."""
+
+    def write(ks: c_void_p) -> None:
+        value = _camera_control(
+            ks, _KSPROPERTY_CAMERACONTROL_FOCUS, _KSPROPERTY_TYPE_GET
+        )
+        _camera_control(
+            ks,
+            _KSPROPERTY_CAMERACONTROL_FOCUS,
+            _KSPROPERTY_TYPE_SET,
+            value,
+            _FLAGS_AUTO,
+        )
+
+    _with_camera(device_name, write)
+
+
+class WindowsCameraControls:
+    """The controls of the camera with one DirectShow device name."""
+
+    def __init__(self, device_name: str) -> None:
+        """Remember the camera; each call opens and closes its own handle."""
+        self._device_name = device_name
+
+    def set_auto_exposure_priority(self, enabled: bool) -> int:
+        """Allow (or forbid) automatic exposure to lower the frame rate."""
+        return set_auto_exposure_priority(self._device_name, enabled)
+
+    def hold_focus(self, position: int | None) -> None:
+        """Stop the lens: at `position`, or at the position the camera reports."""
+        hold_focus(self._device_name, position)
+
+    def release_focus(self) -> None:
+        """Let the camera focus by itself again."""
+        release_focus(self._device_name)
+
+    def close(self) -> None:
+        """Nothing is held between calls."""

@@ -81,6 +81,37 @@ cycle or after daemon startup restores the hardware configuration defaults.
 Keep product-specific calibration in the application rather than changing the
 SDK's packaged hardware YAML.
 
+### Head motor gains
+
+The six head motors share one set of position PID gains. With the packaged
+gains (P=300) the head stops short of a pose under its own weight: a motor
+stands up to 12 degrees from its goal with the head looking 28 degrees down. A
+larger P gain holds the head nearer for the length of a move that needs it:
+
+```python
+from reachy_mini import HeadMotorGains
+
+mini.set_head_motor_gains(HeadMotorGains(p=1600), seconds=0.5)
+try:
+    ...  # a move that needs the head to stand where it was sent
+finally:
+    mini.reset_head_motor_gains(seconds=0.5)
+```
+
+Given `seconds`, the gains go there in steps of even pull over that time: a head
+standing short of its pose jumps when its motors turn stiff at once, and
+glides when they do so over half a second.
+
+The daemon writes the six motors and verifies their register readback before
+the call returns; `reset_head_motor_gains` writes the gains of the daemon's
+hardware configuration again. These are volatile XL330 RAM settings too.
+
+Measured on one wireless robot: with P=1600 the motors stand within 2 degrees
+of their goals and do not shake. An integral gain does not suit these motors:
+a motor stays stuck short of its goal while the integral builds up, then jumps
+past it. Stiff motors push harder on a head that is held or rests on the
+housing: keep them for moves known to be free of it.
+
 ## Sensors & Media
 
 The media architecture is described in detail in the [Media Architecture](media-architecture.md) section. Although accesssing audio and video from the SDK is similar across Reachy Mini versions, the underlying implementation differs.

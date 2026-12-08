@@ -7,6 +7,7 @@ from reachy_mini.io.protocol import (
     AntennaMotionProfile,
     AntennaMotorGains,
     AntennaMotorGainsPair,
+    HeadMotorGains,
     AntennaProfileType,
 )
 from reachy_mini.reachy_mini import ReachyMini
@@ -17,6 +18,7 @@ __all__ = [
     "AntennaMotionProfile",
     "AntennaMotorGains",
     "AntennaMotorGainsPair",
+    "HeadMotorGains",
     "AntennaProfileType",
     "ReachyMini",
     "ReachyMiniApp",
