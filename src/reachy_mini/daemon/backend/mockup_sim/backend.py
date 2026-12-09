@@ -14,8 +14,6 @@ import numpy as np
 import numpy.typing as npt
 
 from reachy_mini.io.protocol import (
-    HeadPoseMsg,
-    JointPositionsMsg,
     MockupSimBackendStatus,
     MotorControlMode,
 )
@@ -118,16 +116,10 @@ class MockupSimBackend(Backend):
                 and self.pose_publisher is not None
                 and not self.is_shutting_down
             ):
-                self.joint_positions_publisher.put(
-                    JointPositionsMsg(
-                        head_joint_positions=self.current_head_joint_positions.tolist(),
-                        antennas_joint_positions=self.current_antenna_joint_positions.tolist(),
-                    )
-                )
-                self.pose_publisher.put(
-                    HeadPoseMsg(
-                        head_pose=self.get_present_head_pose().tolist(),
-                    )
+                self.publish_state(
+                    self.current_head_joint_positions,
+                    self.current_antenna_joint_positions,
+                    self.get_present_head_pose(),
                 )
 
             self.ready.set()
@@ -166,5 +158,3 @@ class MockupSimBackend(Backend):
         No-op in mockup-sim mode.
         """
         pass
-
-

@@ -24,9 +24,7 @@ from reachy_mini.io.protocol import (
     AntennaMotorGains,
     AntennaProfileType,
     HeadMotorGains,
-    HeadPoseMsg,
     ImuDataMsg,
-    JointPositionsMsg,
     MotorControlMode,
     RobotBackendStatus,
 )
@@ -283,16 +281,10 @@ class RobotBackend(Backend):
                         )
 
                 if not self.is_shutting_down:
-                    self.joint_positions_publisher.put(
-                        JointPositionsMsg(
-                            head_joint_positions=head_positions,
-                            antennas_joint_positions=antenna_positions,
-                        )
-                    )
-                    self.pose_publisher.put(
-                        HeadPoseMsg(
-                            head_pose=self.get_present_head_pose().tolist(),
-                        )
+                    self.publish_state(
+                        head_positions,
+                        antenna_positions,
+                        self.get_present_head_pose(),
                     )
 
                     if self.imu_publisher is not None and self.bmi088 is not None:

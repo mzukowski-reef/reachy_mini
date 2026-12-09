@@ -2,23 +2,28 @@
 
 Provides a FastAPI WebSocket endpoint at /ws/sdk for SDK<->daemon communication.
 Each connected client gets a dedicated asyncio.Queue for outbound messages.
-The backend's 50 Hz publishers push state into all client queues via a
-thread-safe bridge (loop.call_soon_threadsafe).
+The backend's 50 Hz control loop pushes its state into all client queues via
+a thread-safe bridge (loop.call_soon_threadsafe), once a cycle.
 
 Client->Server messages use {"type": "...", ...} (parsed via command_adapter).
 
 Server->Client messages are Pydantic models serialized to JSON, e.g.:
     {"type": "joint_positions", "head_joint_positions": [...], ...}
     {"type": "task_progress", "uuid": "...", "finished": true, ...}
+
+A client connected to /ws/sdk?state=binary gets the 50 Hz state as one binary
+frame a cycle (reachy_mini.io.state_frame) in place of the joint_positions
+and head_pose messages; every other message is the same JSON text.
 """
 
 import asyncio
 import logging
 import threading
 from datetime import datetime
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
+import numpy.typing as npt
 from fastapi import WebSocket, WebSocketDisconnect
 
 from reachy_mini.daemon.backend.abstract import Backend
@@ -32,6 +37,12 @@ from reachy_mini.io.protocol import (
     message_adapter,
 )
 from reachy_mini.io.publisher import Publisher
+from reachy_mini.io.state_frame import (
+    STATE_BINARY,
+    STATE_QUERY,
+    pack_state_frame,
+    state_messages,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +55,11 @@ class WSServer(AbstractServer):
         self.backend = backend
         self._cmd_event = threading.Event()
 
-        # Connected client queues (populated when clients connect via handle_client)
-        self._clients: set[asyncio.Queue[str]] = set()
+        # Connected client queues (populated when clients connect via
+        # handle_client): those that take the state as the two JSON messages,
+        # and those that asked for the binary state frame.
+        self._clients: set[asyncio.Queue[str | bytes]] = set()
+        self._binary_state_clients: set[asyncio.Queue[str | bytes]] = set()
 
         # Captured lazily in handle_client() from uvicorn's event loop
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -61,6 +75,9 @@ class WSServer(AbstractServer):
         publisher = Publisher(self._broadcast)
         self.backend.set_joint_positions_publisher(publisher)
         self.backend.set_pose_publisher(publisher)
+        # The control loop's state goes out once a cycle, in the form each
+        # client asked for (publish_state), not through the two publishers.
+        self.backend.set_state_publisher(self.publish_state)
         self.backend.set_imu_publisher(publisher)
         self.backend.set_recording_publisher(publisher)
 
@@ -73,6 +90,7 @@ class WSServer(AbstractServer):
     def stop(self) -> None:
         """Stop the WebSocket server."""
         self._clients.clear()
+        self._binary_state_clients.clear()
         self._loop = None
 
     def command_received_event(self) -> threading.Event:
@@ -89,17 +107,63 @@ class WSServer(AbstractServer):
             return
 
         def _put(msg: str = msg) -> None:
-            for q in list(self._clients):
-                try:
-                    q.put_nowait(msg)
-                except asyncio.QueueFull:
-                    try:
-                        q.get_nowait()
-                        q.put_nowait(msg)
-                    except (asyncio.QueueEmpty, asyncio.QueueFull):
-                        pass
+            for q in (*self._clients, *self._binary_state_clients):
+                self._offer(q, msg)
 
         self._loop.call_soon_threadsafe(_put)
+
+    @staticmethod
+    def _offer(q: asyncio.Queue[str | bytes], msg: str | bytes) -> None:
+        """Queue a message for one client, dropping its oldest when full."""
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+                q.put_nowait(msg)
+            except (asyncio.QueueEmpty, asyncio.QueueFull):
+                pass
+
+    def publish_state(
+        self,
+        head_joint_positions: Sequence[float] | npt.NDArray[np.float64],
+        antennas_joint_positions: Sequence[float] | npt.NDArray[np.float64],
+        head_pose: npt.NDArray[np.float64],
+    ) -> None:
+        """Publish one control cycle's state to all connected clients.
+
+        Thread-safe; called from the backend's control loop.  The state is
+        serialized once for each form a connected client takes, and the
+        event loop is woken once for all of them.
+        """
+        loop = self._loop
+        if loop is None:
+            return
+        frame: bytes | None = None
+        messages: tuple[str, ...] = ()
+        if self._binary_state_clients:
+            frame = pack_state_frame(
+                head_joint_positions, antennas_joint_positions, head_pose
+            )
+        if self._clients:
+            messages = tuple(
+                msg.model_dump_json()
+                for msg in state_messages(
+                    head_joint_positions, antennas_joint_positions, head_pose
+                )
+            )
+        if frame is None and not messages:
+            return
+
+        def _put() -> None:
+            if frame is not None:
+                for q in list(self._binary_state_clients):
+                    self._offer(q, frame)
+            for q in list(self._clients):
+                for msg in messages:
+                    self._offer(q, msg)
+
+        loop.call_soon_threadsafe(_put)
 
     def publish_status(self, json_str: str) -> None:
         """Publish daemon status to all connected clients.
@@ -122,8 +186,13 @@ class WSServer(AbstractServer):
 
         await websocket.accept()
 
-        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=100)
-        self._clients.add(queue)
+        queue: asyncio.Queue[str | bytes] = asyncio.Queue(maxsize=100)
+        clients = (
+            self._binary_state_clients
+            if websocket.query_params.get(STATE_QUERY) == STATE_BINARY
+            else self._clients
+        )
+        clients.add(queue)
 
         send_task = asyncio.create_task(self._send_loop(websocket, queue))
         try:
@@ -134,13 +203,18 @@ class WSServer(AbstractServer):
             logger.error(f"WS client error: {e}")
         finally:
             send_task.cancel()
-            self._clients.discard(queue)
+            clients.discard(queue)
 
-    async def _send_loop(self, websocket: WebSocket, queue: asyncio.Queue[str]) -> None:
+    async def _send_loop(
+        self, websocket: WebSocket, queue: asyncio.Queue[str | bytes]
+    ) -> None:
         """Forward queued messages to the WebSocket client."""
         while True:
             msg = await queue.get()
-            await websocket.send_text(msg)
+            if isinstance(msg, bytes):
+                await websocket.send_bytes(msg)
+            else:
+                await websocket.send_text(msg)
 
     async def _recv_loop(self, websocket: WebSocket) -> None:
         """Receive and dispatch client messages."""
@@ -164,6 +238,7 @@ class WSServer(AbstractServer):
 
     def _handle_command(self, cmd: AnyCommand) -> None:
         """Dispatch a validated command through Backend.process_command."""
+
         def send(resp: dict[str, Any]) -> None:
             pass  # SDK commands are fire-and-forget
 

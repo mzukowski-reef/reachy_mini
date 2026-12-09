@@ -1,10 +1,12 @@
 import asyncio
+import json
 import re
 import threading
 
 import numpy as np
 import pytest
 import uvicorn
+import websockets.sync.client as ws_sync
 
 from reachy_mini.daemon.app.main import CORS_ORIGIN_REGEX, Args, create_app
 from reachy_mini.daemon.daemon import Daemon
@@ -93,6 +95,40 @@ async def test_daemon_client_disconnection() -> None:
         await _stop_app_server(server, thread)
 
     await asyncio.gather(simple_client(), wait_for_client())
+
+
+@pytest.mark.asyncio
+async def test_sdk_client_gets_the_state_as_binary_frames() -> None:
+    """The SDK's client is sent one binary state frame a cycle, another client JSON."""
+    daemon, server, thread, port = await _start_app_server()
+
+    def clients() -> None:
+        with ReachyMini(host="localhost", port=port, media_backend="no_media") as mini:
+            client = mini.client
+            assert client._last_state is not None
+            assert client._last_joint_positions is None
+            assert client._last_head_pose is None
+            head, antennas = client.get_current_joints()
+            assert len(head) == 7 and len(antennas) == 2
+            assert np.allclose(
+                client.get_current_head_pose(),
+                daemon.backend.get_present_head_pose(),
+            )
+            assert client.is_connected()
+
+            # A client that does not ask keeps the two JSON messages.
+            with ws_sync.connect(f"ws://localhost:{port}/ws/sdk") as plain:
+                seen: set[str] = set()
+                while not {"joint_positions", "head_pose"} <= seen:
+                    frame = plain.recv(timeout=5.0)
+                    assert isinstance(frame, str)
+                    seen.add(json.loads(frame)["type"])
+
+    try:
+        await asyncio.to_thread(clients)
+    finally:
+        await daemon.stop(goto_sleep_on_stop=False)
+        await _stop_app_server(server, thread)
 
 
 @pytest.mark.asyncio
