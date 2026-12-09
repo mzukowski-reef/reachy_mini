@@ -32,6 +32,13 @@ from reachy_mini.io.protocol import (
     TaskRequest,
     server_msg_adapter,
 )
+from reachy_mini.io.state_frame import (
+    STATE_BINARY,
+    STATE_QUERY,
+    state_head_pose,
+    state_joints,
+    unpack_state_frame,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +62,10 @@ class WSClient(AbstractClient):
         self.status_received = threading.Event()
         self.imu_data_received = threading.Event()
 
+        # The robot's state as last received: one binary frame's values
+        # from a daemon that sends them (state_frame), otherwise the two
+        # JSON messages.
+        self._last_state: tuple[float, ...] | None = None
         self._last_joint_positions: JointPositionsMsg | None = None
         self._last_head_pose: HeadPoseMsg | None = None
         self._last_imu_data: ImuDataMsg | None = None
@@ -71,9 +82,15 @@ class WSClient(AbstractClient):
         self._stop_event = threading.Event()
         self._heartbeat = threading.Event()
 
-        uri = f"ws://{host}:{port}/ws/sdk"
+        # The 50 Hz state as one binary frame a cycle; a daemon that does
+        # not know the query sends the two JSON messages as before.
+        uri = f"ws://{host}:{port}/ws/sdk?{STATE_QUERY}={STATE_BINARY}"
         try:
-            self._ws = ws_sync.connect(uri)
+            # No per-message compression: the daemon sends some 150 short
+            # JSON messages a second, and deflating each cost the daemon
+            # and its client a tenth of a core of the wireless robot's
+            # computer for a few kilobytes a second.
+            self._ws = ws_sync.connect(uri, compression=None)
         except (OSError, websockets.exceptions.InvalidHandshake, TimeoutError) as e:
             raise ConnectionError(f"Failed to connect to {uri}: {e}") from e
 
@@ -156,7 +173,13 @@ class WSClient(AbstractClient):
                 if self._stop_event.is_set():
                     break
                 if isinstance(raw, bytes):
-                    raw = raw.decode("utf-8")
+                    state = unpack_state_frame(raw)
+                    if state is not None:
+                        self._last_state = state
+                        self._heartbeat.set()
+                        self.joint_position_received.set()
+                        self.head_pose_received.set()
+                        continue
                 try:
                     msg = server_msg_adapter.validate_json(raw)
                 except ValidationError:
@@ -198,6 +221,9 @@ class WSClient(AbstractClient):
 
     def get_current_joints(self) -> tuple[list[float], list[float]]:
         """Get the current joint positions."""
+        state = self._last_state
+        if state is not None:
+            return state_joints(state)
         assert self._last_joint_positions is not None, (
             "No joint positions received yet. Wait for the client to connect."
         )
@@ -208,6 +234,9 @@ class WSClient(AbstractClient):
 
     def get_current_head_pose(self) -> npt.NDArray[np.float64]:
         """Get the current head pose as a 4x4 matrix."""
+        state = self._last_state
+        if state is not None:
+            return state_head_pose(state)
         assert self._last_head_pose is not None, "No head pose received yet."
         return np.array(self._last_head_pose.head_pose)
 

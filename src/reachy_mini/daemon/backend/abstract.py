@@ -19,7 +19,7 @@ import typing
 from abc import abstractmethod
 from pathlib import Path
 from time import monotonic
-from typing import Annotated, Any, Callable, Dict, Optional
+from typing import Annotated, Any, Callable, Dict, Optional, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
@@ -87,6 +87,7 @@ from reachy_mini.io.protocol import (
     command_adapter,
 )
 from reachy_mini.io.publisher import Publisher
+from reachy_mini.io.state_frame import state_messages
 
 if typing.TYPE_CHECKING:
     from reachy_mini.kinematics import AnyKinematics
@@ -220,6 +221,17 @@ class Backend:
 
         self.joint_positions_publisher: Publisher | None = None
         self.pose_publisher: Publisher | None = None
+        self.state_publisher: (
+            Callable[
+                [
+                    Sequence[float] | NDArray[np.float64],
+                    Sequence[float] | NDArray[np.float64],
+                    NDArray[np.float64],
+                ],
+                None,
+            ]
+            | None
+        ) = None
         self.recording_publisher: Publisher | None = None
         self.imu_publisher: Publisher | None = None
         self.error: str | None = None  # To store any error that occurs during execution
@@ -463,6 +475,52 @@ class Backend:
 
         """
         self.pose_publisher = publisher
+
+    def set_state_publisher(
+        self,
+        publisher: Callable[
+            [
+                Sequence[float] | NDArray[np.float64],
+                Sequence[float] | NDArray[np.float64],
+                NDArray[np.float64],
+            ],
+            None,
+        ],
+    ) -> None:
+        """Set the publisher of a control cycle's whole state.
+
+        Args:
+            publisher: Called with the head joint positions, the antenna joint
+                positions and the 4x4 head pose.  When set, publish_state
+                uses it in place of the joint positions and pose publishers.
+
+        """
+        self.state_publisher = publisher
+
+    def publish_state(
+        self,
+        head_joint_positions: Sequence[float] | NDArray[np.float64],
+        antennas_joint_positions: Sequence[float] | NDArray[np.float64],
+        head_pose: NDArray[np.float64],
+    ) -> None:
+        """Publish the joint positions and the head pose of one control cycle.
+
+        Through the state publisher when one is set: it serializes the state
+        once a cycle, in the form its clients take.  Otherwise as the two
+        messages of the joint positions and pose publishers.
+        """
+        if self.state_publisher is not None:
+            self.state_publisher(
+                head_joint_positions, antennas_joint_positions, head_pose
+            )
+            return
+        if self.joint_positions_publisher is None or self.pose_publisher is None:
+            return
+        joints, pose = state_messages(
+            head_joint_positions, antennas_joint_positions, head_pose
+        )
+        self.joint_positions_publisher.put(joints)
+        self.pose_publisher.put(pose)
 
     def set_imu_publisher(self, publisher: Publisher) -> None:
         """Set the publisher for IMU data.

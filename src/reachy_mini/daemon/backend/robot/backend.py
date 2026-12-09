@@ -6,6 +6,7 @@ It uses the `ReachyMiniMotorController` to communicate with the robot's motors.
 """
 
 import logging
+import os
 import struct
 import time
 from collections.abc import Iterable
@@ -23,9 +24,7 @@ from reachy_mini.io.protocol import (
     AntennaMotorGains,
     AntennaProfileType,
     HeadMotorGains,
-    HeadPoseMsg,
     ImuDataMsg,
-    JointPositionsMsg,
     MotorControlMode,
     RobotBackendStatus,
 )
@@ -155,8 +154,15 @@ class RobotBackend(Backend):
             1.0 / hardware_error_check_frequency
         )  # seconds
 
-        # Initialize IMU for wireless version
-        if wireless_version:
+        # Initialize IMU for wireless version. The control loop reads it over
+        # I2C on every cycle, which took a fifth of a core of the wireless
+        # robot's computer; REACHY_MINI_IMU=off leaves it unread for an
+        # application that does not use it.
+        imu_wanted = os.environ.get("REACHY_MINI_IMU", "on").strip().lower() != "off"
+        if wireless_version and not imu_wanted:
+            self.logger.info("BMI088 IMU left unread (REACHY_MINI_IMU=off)")
+            self.bmi088 = None
+        elif wireless_version:
             try:
                 from bmi088 import BMI088
 
@@ -275,16 +281,10 @@ class RobotBackend(Backend):
                         )
 
                 if not self.is_shutting_down:
-                    self.joint_positions_publisher.put(
-                        JointPositionsMsg(
-                            head_joint_positions=head_positions,
-                            antennas_joint_positions=antenna_positions,
-                        )
-                    )
-                    self.pose_publisher.put(
-                        HeadPoseMsg(
-                            head_pose=self.get_present_head_pose().tolist(),
-                        )
+                    self.publish_state(
+                        head_positions,
+                        antenna_positions,
+                        self.get_present_head_pose(),
                     )
 
                     if self.imu_publisher is not None and self.bmi088 is not None:

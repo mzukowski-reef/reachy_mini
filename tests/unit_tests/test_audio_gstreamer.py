@@ -103,3 +103,35 @@ def test_push_without_appsrc_returns_none() -> None:
     ret = AudioBase._push_appsrc_buffer(fake, np.zeros(100, dtype=np.float32))
 
     assert ret is None
+
+
+def test_wobbler_appsinks_hand_samples_to_python_only_for_a_wobbler() -> None:
+    """Without a wobbler an appsink drops its samples itself: no callback."""
+    from reachy_mini.media.audio_gstreamer import GStreamerAudio
+
+    fake = SimpleNamespace(
+        SAMPLE_RATE=AudioBase.SAMPLE_RATE,
+        _head_wobbler=None,
+        _on_wobbler_sample=lambda _appsink: Gst.FlowReturn.OK,
+        _player_wobbler_appsink=None,
+        _file_wobbler_appsink=None,
+    )
+    audio = cast(GStreamerAudio, fake)
+
+    player = GStreamerAudio._make_wobbler_appsink(audio)
+    fake._player_wobbler_appsink = player
+    assert player.get_property("emit-signals") is False
+    assert player.get_property("drop") is True
+
+    GStreamerAudio._set_wobbler_samples(audio, True)
+    assert player.get_property("emit-signals") is True
+
+    # A sound file started while wobbling is on is tapped from its start.
+    fake._head_wobbler = object()
+    file_sink = GStreamerAudio._make_wobbler_appsink(audio)
+    fake._file_wobbler_appsink = file_sink
+    assert file_sink.get_property("emit-signals") is True
+
+    GStreamerAudio._set_wobbler_samples(audio, False)
+    assert player.get_property("emit-signals") is False
+    assert file_sink.get_property("emit-signals") is False

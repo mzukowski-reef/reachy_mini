@@ -21,6 +21,9 @@ Server->Client message types:
     joint_positions, head_pose, imu_data, recorded_data,
     daemon_status, task_progress, log_line, log_stream_error,
     update_progress
+
+A client connected to /ws/sdk?state=binary gets joint_positions and head_pose
+as one binary frame a control cycle instead (reachy_mini.io.state_frame).
 """
 
 from datetime import datetime
