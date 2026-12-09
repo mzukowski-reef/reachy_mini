@@ -73,7 +73,11 @@ class WSClient(AbstractClient):
 
         uri = f"ws://{host}:{port}/ws/sdk"
         try:
-            self._ws = ws_sync.connect(uri)
+            # No per-message compression: the daemon sends some 150 short
+            # JSON messages a second, and deflating each cost the daemon
+            # and its client a tenth of a core of the wireless robot's
+            # computer for a few kilobytes a second.
+            self._ws = ws_sync.connect(uri, compression=None)
         except (OSError, websockets.exceptions.InvalidHandshake, TimeoutError) as e:
             raise ConnectionError(f"Failed to connect to {uri}: {e}") from e
 
