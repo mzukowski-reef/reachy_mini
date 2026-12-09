@@ -12,7 +12,6 @@ from typing import Annotated
 import numpy as np
 from numpy.typing import NDArray
 from reachy_mini_rust_kinematics import ReachyMiniRustKinematics
-from scipy.spatial.transform import Rotation as R
 
 import reachy_mini
 
@@ -121,11 +120,13 @@ class AnalyticalKinematics:
                     self.kin.forward_kinematics(_joint_angles, body_yaw)
                 )
             assert T_world_platform is not None
-            euler = R.from_matrix(T_world_platform[:3, :3]).as_euler(
-                "xyz", degrees=True
-            )
-            # check that head is upright. Recompute with epsilon adjustments if not
-            if not (euler[0] > 90 or euler[0] < -90 or euler[1] > 90 or euler[1] < -90):
+            # Check that the head is upright, and recompute with epsilon
+            # adjustments if not. Upright is a roll within 90 degrees (the
+            # pitch of an "xyz" Euler triple never leaves that range), which
+            # is the head's own z axis pointing up: one entry of the matrix.
+            # Converting to Euler angles for it, 50 times a second, took 6%
+            # of a core on the wireless robot's computer.
+            if T_world_platform[2, 2] >= 0.0:
                 ok = True
             else:
                 self.logger.warning("Head is not upright, recomputing FK")

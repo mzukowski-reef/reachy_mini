@@ -108,6 +108,10 @@ class GStreamerAudio(AudioBase):
         super().__init__(log_level=log_level)
 
         self._head_wobbler: Optional[HeadWobbler] = None
+        # The wobbler appsinks alive now: the player's own and that of the
+        # sound file being played, if any.
+        self._player_wobbler_appsink: Optional[Gst.Element] = None
+        self._file_wobbler_appsink: Optional[Gst.Element] = None
 
         self._loop = GLib.MainLoop()
         self._thread_bus_calls = Thread(target=lambda: self._loop.run(), daemon=True)
@@ -231,9 +235,19 @@ class GStreamerAudio(AudioBase):
         appsink.set_property("drop", True)
         appsink.set_property("max-buffers", 5)
         appsink.set_property("sync", True)
-        appsink.set_property("emit-signals", True)
+        # Samples come to Python only while a wobbler takes them: without
+        # one the appsink drops them itself. A callback for every buffer of
+        # a player nobody wobbles to took 6% of a core on the wireless
+        # robot's computer.
+        appsink.set_property("emit-signals", self._head_wobbler is not None)
         appsink.connect("new-sample", self._on_wobbler_sample)
         return appsink
+
+    def _set_wobbler_samples(self, wanted: bool) -> None:
+        """Have the wobbler appsinks hand their samples to Python, or not."""
+        for appsink in (self._player_wobbler_appsink, self._file_wobbler_appsink):
+            if appsink is not None:
+                appsink.set_property("emit-signals", wanted)
 
     def _on_wobbler_sample(self, appsink: Gst.Element) -> Gst.FlowReturn:
         """GStreamer callback: forward audio buffer to the head wobbler.
@@ -276,6 +290,7 @@ class GStreamerAudio(AudioBase):
         ac_wobbler = Gst.ElementFactory.make("audioconvert")
         ar_wobbler = Gst.ElementFactory.make("audioresample")
         appsink_wobbler = self._make_wobbler_appsink()
+        self._file_wobbler_appsink = appsink_wobbler
 
         for el in (
             tee,
@@ -345,6 +360,7 @@ class GStreamerAudio(AudioBase):
         ac_wobbler = Gst.ElementFactory.make("audioconvert")
         ar_wobbler = Gst.ElementFactory.make("audioresample")
         appsink_wobbler = self._make_wobbler_appsink()
+        self._player_wobbler_appsink = appsink_wobbler
 
         for el in (
             self._appsrc,
@@ -536,6 +552,7 @@ class GStreamerAudio(AudioBase):
         if self._head_wobbler is not None:
             self._head_wobbler.stop()
         self._head_wobbler = HeadWobbler(callback, sample_rate=self.SAMPLE_RATE)
+        self._set_wobbler_samples(True)
         self.logger.info("Head wobbler enabled")
 
     def disable_wobbling(self) -> None:
@@ -543,6 +560,7 @@ class GStreamerAudio(AudioBase):
         if self._head_wobbler is not None:
             self._head_wobbler.stop()
             self._head_wobbler = None
+            self._set_wobbler_samples(False)
             self.logger.info("Head wobbler disabled")
 
     def cleanup(self) -> None:
