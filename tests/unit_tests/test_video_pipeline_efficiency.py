@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from threading import Lock
 from unittest.mock import MagicMock
 
@@ -304,16 +305,60 @@ def test_video_pipeline_omits_disabled_ipc_branch(monkeypatch) -> None:  # type:
     assert queue_webrtc.get_property("max-size-buffers") == 1
     assert queue_webrtc.get_property("max-size-bytes") == 0
     assert queue_webrtc.get_property("max-size-time") == 0
-    assert pipeline.get_by_name("video_demand_gate") is not None
-    selector = pipeline.get_by_name("video_demand_selector")
-    assert selector is not None
-    assert selector.get_property("active-pad") == server._video_idle_pad
+    gate = pipeline.get_by_name("video_demand_gate")
+    assert gate is not None
+    assert pipeline.get_by_name("video_demand_selector") is not None
+    assert gate.get_property("drop") is True
 
     server._set_video_consumer_active("peer-a", active=True)
-    assert selector.get_property("active-pad") == server._video_camera_pad
+    assert gate.get_property("drop") is False
 
     server._set_video_consumer_active("peer-a", active=False)
-    assert selector.get_property("active-pad") == server._video_idle_pad
+    assert gate.get_property("drop") is True
+
+
+def _active_pad_when(selector: Gst.Element, expected: Gst.Pad | None) -> Gst.Pad | None:
+    """Return the selector's active pad once it is `expected`, or after 5 s.
+
+    GStreamer 1.28 takes a pad set as active once frames flow through it:
+    before the stream starts it reports no active pad, though the one set is
+    the one it starts with. 1.24 reports a pad as soon as it is set.
+    """
+    deadline = time.monotonic() + 5.0
+    pad = selector.get_property("active-pad")
+    while pad != expected and time.monotonic() < deadline:
+        time.sleep(0.01)
+        pad = selector.get_property("active-pad")
+    return pad
+
+
+def test_demand_selector_feeds_idle_frames_until_a_peer_watches(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Black idle frames pass until a WebRTC peer consumes video, the camera's while it does."""
+    server = _make_server(monkeypatch)
+    server._video_ipc_enabled = False
+    server._video_demand_gate = Gst.ElementFactory.make("valve")
+    pipeline = Gst.Pipeline.new("test-video-demand-selector")
+    camera = Gst.ElementFactory.make("videotestsrc")
+    camera.set_property("is-live", True)
+    sink = Gst.ElementFactory.make("fakesink")
+    pipeline.add(camera)
+    pipeline.add(sink)
+    selector = server._build_video_demand_selector(camera, pipeline)
+    assert selector.link(sink)
+
+    pipeline.set_state(Gst.State.PLAYING)
+    try:
+        idle = server._video_idle_pad
+        assert _active_pad_when(selector, idle) == idle
+
+        server._set_video_consumer_active("peer-a", active=True)
+        camera_pad = server._video_camera_pad
+        assert _active_pad_when(selector, camera_pad) == camera_pad
+
+        server._set_video_consumer_active("peer-a", active=False)
+        assert _active_pad_when(selector, idle) == idle
+    finally:
+        pipeline.set_state(Gst.State.NULL)
 
 
 def test_webrtc_demand_gate_wraps_expensive_jpeg_processing(monkeypatch) -> None:  # type: ignore[no-untyped-def]
