@@ -349,6 +349,14 @@ class RobotBackend(Backend):
         self.c = None
         super().close()
 
+    def _read_registers(self, motor_id: int, address: int, length: int) -> list[int]:
+        """Read `length` bytes of a motor's registers from `address`, as ints.
+
+        The motor controller gives them as bytes or as a list, by its build.
+        """
+        assert self.c is not None, "Motor controller not initialized or already closed."
+        return list(self.c.async_read_raw_bytes(motor_id, address, length))
+
     def _antenna_motor_ids(self) -> tuple[int, int]:
         """Return right and left antenna IDs without relying on fixed numbers."""
         return self.name2id["right_antenna"], self.name2id["left_antenna"]
@@ -538,11 +546,7 @@ class RobotBackend(Backend):
             if restore_torque_ids:
                 self.c.disable_torque_on_ids(restore_torque_ids)
                 for motor_id in changed_ids:
-                    torque = self.c.async_read_raw_bytes(
-                        motor_id,
-                        _TORQUE_ENABLE_ADDRESS,
-                        1,
-                    )
+                    torque = self._read_registers(motor_id, _TORQUE_ENABLE_ADDRESS, 1)
                     if torque != [0]:
                         raise RuntimeError(
                             f"Could not disable antenna motor {motor_id} before changing Drive Mode"
@@ -555,11 +559,7 @@ class RobotBackend(Backend):
                     _DRIVE_MODE_ADDRESS,
                     [updated],
                 )
-                verified = self.c.async_read_raw_bytes(
-                    motor_id,
-                    _DRIVE_MODE_ADDRESS,
-                    1,
-                )
+                verified = self._read_registers(motor_id, _DRIVE_MODE_ADDRESS, 1)
                 if verified != [updated]:
                     raise RuntimeError(
                         f"Could not enable time-based profiles for antenna motor {motor_id}"
