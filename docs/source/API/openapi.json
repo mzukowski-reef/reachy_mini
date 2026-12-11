@@ -584,6 +584,42 @@
         }
       }
     },
+    "/api/camera/still": {
+      "get": {
+        "summary": "Get Camera Still",
+        "description": "Get a JPEG of the camera's next frame, at its still size.\n\nThe frame is exposed after the request came, so a client that waited for\nthe robot to stand still gets a still picture. It shows what the stream\nshows, in more detail (1920x1080 on the Reachy Mini cameras).",
+        "operationId": "get_camera_still_api_camera_still_get",
+        "responses": {
+          "200": {
+            "description": "The JPEG.",
+            "content": {
+              "image/jpeg": {}
+            }
+          },
+          "409": {
+            "description": "No camera, or it gives no such frame."
+          }
+        }
+      }
+    },
+    "/api/camera/photo": {
+      "post": {
+        "summary": "Take Camera Photo",
+        "description": "Take a JPEG photo at the sensor's full resolution.\n\nThe camera switches its mode for the photo and back without closing, so\nit keeps its exposure; the stream misses about half a second of frames\nand keeps its size and field.",
+        "operationId": "take_camera_photo_api_camera_photo_post",
+        "responses": {
+          "200": {
+            "description": "The JPEG.",
+            "content": {
+              "image/jpeg": {}
+            }
+          },
+          "409": {
+            "description": "No camera, or it gives no such frame."
+          }
+        }
+      }
+    },
     "/api/camera/focus-hold": {
       "post": {
         "summary": "Hold Camera Focus",
@@ -2953,6 +2989,46 @@
             },
             "type": "array",
             "title": "D"
+          },
+          "stream": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FrameSize"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "still": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FrameSize"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "photo": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FrameSize"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sensor_field": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SensorField"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -2964,7 +3040,7 @@
           "D"
         ],
         "title": "CameraSpecsResponse",
-        "description": "Full camera specifications as detected by the daemon."
+        "description": "Full camera specifications as detected by the daemon.\n\n``stream``, ``still`` and ``photo`` are the frames the running daemon\ngives (null when it gives none or has no camera); they all show the same\npart of the sensor, ``sensor_field`` when the daemon chooses it (null\nwhen the resolutions' crop factors say it)."
       },
       "DaemonState": {
         "type": "string",
@@ -3205,6 +3281,25 @@
         "type": "object",
         "title": "FaceTarget",
         "description": "Latest daemon-side face target used for head tracking."
+      },
+      "FrameSize": {
+        "properties": {
+          "width": {
+            "type": "integer",
+            "title": "Width"
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          }
+        },
+        "type": "object",
+        "required": [
+          "width",
+          "height"
+        ],
+        "title": "FrameSize",
+        "description": "Width and height of a kind of frame the daemon gives."
       },
       "FullBodyTarget": {
         "properties": {
@@ -3899,6 +3994,45 @@
         ],
         "title": "RobotBackendStatus",
         "description": "Status of the Robot Backend."
+      },
+      "SensorField": {
+        "properties": {
+          "x": {
+            "type": "integer",
+            "title": "X"
+          },
+          "y": {
+            "type": "integer",
+            "title": "Y"
+          },
+          "width": {
+            "type": "integer",
+            "title": "Width"
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          },
+          "sensor_width": {
+            "type": "integer",
+            "title": "Sensor Width"
+          },
+          "sensor_height": {
+            "type": "integer",
+            "title": "Sensor Height"
+          }
+        },
+        "type": "object",
+        "required": [
+          "x",
+          "y",
+          "width",
+          "height",
+          "sensor_width",
+          "sensor_height"
+        ],
+        "title": "SensorField",
+        "description": "The part of the sensor every frame shows, in the sensor's pixels."
       },
       "SourceKind": {
         "type": "string",

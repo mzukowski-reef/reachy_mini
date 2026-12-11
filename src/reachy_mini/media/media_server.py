@@ -49,6 +49,11 @@ from reachy_mini.media.camera_constants import (
     ReachyMiniLiteCamSpecs,
 )
 from reachy_mini.media.camera_controls import open_camera_controls
+from reachy_mini.media.camera_stills import (
+    CameraMode,
+    StillOutput,
+    build_still_branch,
+)
 from reachy_mini.media.camera_utils import intrinsics_for_size
 from reachy_mini.media.device_detection import get_audio_device, get_video_device
 from reachy_mini.media.gstreamer_utils import handle_default_bus_message
@@ -91,6 +96,26 @@ DEFAULT_PROCESSING_SIZE = (1280, 720)
 DEFAULT_PROCESSING_FRAMERATE = 15
 VALVE_DROP_MODE_TRANSFORM_TO_GAP = 2
 VIDEO_TEST_PATTERN_BLACK = 2
+# The wireless robot's camera (IMX708 wide) on libcamera picks its sensor mode
+# by the largest output asked for: up to 1536x864 it takes the 1536x864 mode,
+# the middle 3072x1728 of the sensor binned, which sees 77 degrees across of
+# the lens's 100. Pinned, the 2304x1296 mode bins the whole sensor at no cost
+# that shows: 3.2% of a CM4 core for a 480x270 stream at 12 fps either way
+# (2026-12-10). Photos take the full-resolution mode, with the same field.
+RPI_STREAM_SENSOR_CONFIG = "sensor/config,width=2304,height=1296,depth=10"
+RPI_PHOTO_SENSOR_CONFIG = "sensor/config,width=4608,height=2592,depth=10"
+# The image signal processor's two outputs share one colour space. BT.601
+# limited range is what OpenCV's YUV conversions assume and what players
+# assume for small video. The smaller output, the stream, must be YUV 4:2:0
+# (in YUY2 it took a whole core) and NV12 rather than I420: at 480 px wide the
+# processor pads I420's 240-byte chroma rows, libcamerasrc then copies each
+# frame into system memory and the local IPC sink refuses it ("Expecting
+# buffers with FD memories"). NV12's rows are 480 bytes and go through
+# without a copy, at 3.5% of a CM4 core as YUY2 did (2026-12-10).
+RPI_COLORIMETRY = "bt601"
+RPI_STREAM_FORMAT = "NV12"
+# The Lite's first photo frame is a quarter darker; 0.2 s later it is right.
+USB_PHOTO_SETTLE_S = 0.25
 # What the media server opens a camera by when nothing moves its lens: the
 # Raspberry Pi's CSI camera (libcamera focuses only when asked to) and the
 # simulated ones.
@@ -309,6 +334,11 @@ class GstMediaServer:
         self._video_demand_selector: Optional[Gst.Element] = None
         self._video_camera_pad: Optional[Gst.Pad] = None
         self._video_idle_pad: Optional[Gst.Pad] = None
+        # The camera source and what the still output is built from.
+        self._camera_source: Optional[Gst.Element] = None
+        self._mjpeg_capsfilters: Optional[tuple[Gst.Element, Gst.Element]] = None
+        self._still_tee: Optional[Gst.Element] = None
+        self._still_output: Optional[StillOutput] = None
         self._incoming_audio: Dict[str, Dict[str, Any]] = {}
         self._playbin: Optional[Gst.Element] = None
         self._head_wobbler: Optional[HeadWobbler] = None
@@ -331,6 +361,7 @@ class GstMediaServer:
         self._video_demand_selector = None
         self._video_camera_pad = None
         self._video_idle_pad = None
+        self._release_still_output()
         self._pipeline_sender = Gst.Pipeline.new("reachymini_webrtc_sender")
         self._bus_sender = self._pipeline_sender.get_bus()
         self._watch_pipeline(self._pipeline_sender)
@@ -1143,6 +1174,7 @@ class GstMediaServer:
         last_source = source_elements[-1]
 
         is_rpi = cam_path == "imx708"
+        self._still_output = self._build_still_output(pipeline, is_rpi=is_rpi)
 
         if not self._video_ipc_enabled:
             last_source = self._build_video_demand_selector(last_source, pipeline)
@@ -1266,21 +1298,224 @@ class GstMediaServer:
         return elements
 
     def _build_libcamera_source(self) -> list[Gst.Element]:
-        """Build source chain for RPi CSI camera (libcamerasrc)."""
-        camerasrc = Gst.ElementFactory.make("libcamerasrc")
-        width, height = self.processing_resolution
-        caps = Gst.Caps.from_string(
-            f"video/x-raw,width={width},height={height},"
-            f"framerate={self.processing_framerate}/1,format=YUY2,"
-            "colorimetry=bt709,interlace-mode=progressive"
-        )
+        """Build source chain for RPi CSI camera (libcamerasrc).
+
+        The stream comes from the image signal processor's smaller output, on
+        the source's ``src`` pad; `_build_still_output` takes stills and
+        photos from its larger one. The sensor mode is pinned to the whole
+        sensor, so both show the lens's full field.
+        """
+        camerasrc = Gst.ElementFactory.make("libcamerasrc", "camera_source")
         capsfilter = Gst.ElementFactory.make("capsfilter")
-        capsfilter.set_property("caps", caps)
+        capsfilter.set_property("caps", self._rpi_stream_caps())
 
         elements = [camerasrc, capsfilter, *self._build_video_demand_gate()]
         if not all(elements):
             raise RuntimeError("Failed to create libcamerasrc elements")
+        camerasrc.set_property(
+            "sensor-config", Gst.Structure.new_from_string(RPI_STREAM_SENSOR_CONFIG)
+        )
+        Gst.util_set_object_arg(
+            camerasrc.get_static_pad("src"), "stream-role", "view-finder"
+        )
+        self._camera_source = camerasrc
         return elements
+
+    def _rpi_stream_caps(self) -> Gst.Caps:
+        """Caps of the RPi camera's smaller output: the shared NV12 stream."""
+        width, height = self.processing_resolution
+        return Gst.Caps.from_string(
+            f"video/x-raw,width={width},height={height},"
+            f"framerate={self.processing_framerate}/1,format={RPI_STREAM_FORMAT},"
+            f"colorimetry={RPI_COLORIMETRY},interlace-mode=progressive"
+        )
+
+    def _rpi_still_caps(
+        self, width: int, height: int, framerate: Optional[int]
+    ) -> Gst.Caps:
+        """Caps of the RPi camera's larger output: I420 in the stream's colours."""
+        rate = "" if framerate is None else f"framerate={framerate}/1,"
+        return Gst.Caps.from_string(
+            f"video/x-raw,width={width},height={height},{rate}format=I420,"
+            f"colorimetry={RPI_COLORIMETRY},interlace-mode=progressive"
+        )
+
+    def _still_tee_for(
+        self,
+        camsrc: Gst.Element,
+        capsfilter: Gst.Element,
+        limited_capsfilter: Gst.Element,
+    ) -> list[Gst.Element]:
+        """Return the tee that taps an MJPEG camera's frames for stills.
+
+        It sits before the stream's decoder and demand gate, so a still is the
+        camera's own JPEG, given whether or not the stream is being decoded.
+        Cameras whose specs name no still get no tee.
+        """
+        if self.camera_specs.still_resolution is None:
+            return []
+        tee = Gst.ElementFactory.make("tee", "still_tee")
+        if tee is None:
+            raise RuntimeError("Failed to create the still tee")
+        self._camera_source = camsrc
+        self._mjpeg_capsfilters = (capsfilter, limited_capsfilter)
+        self._still_tee = tee
+        return [tee]
+
+    def _build_still_output(
+        self, pipeline: Gst.Pipeline, *, is_rpi: bool
+    ) -> Optional[StillOutput]:
+        """Add the closed output that gives stills and photos, if any.
+
+        Raspberry Pi: the camera's second output (a ``src_%u`` request pad).
+        MJPEG cameras: the still tee their source chain made. Others give
+        none.
+        """
+        still = self.camera_specs.still_resolution
+        source = self._camera_source
+        if still is None or source is None:
+            return None
+        photo = self.camera_specs.photo_resolution
+        still_size = (still.value[0], still.value[1])
+        if is_rpi:
+            pad = source.request_pad_simple("src_%u")
+            capsfilter = Gst.ElementFactory.make("capsfilter", "still_caps")
+            if pad is None or capsfilter is None:
+                raise RuntimeError("Failed to create the camera's still output")
+            pipeline.add(capsfilter)
+            if pad.link(capsfilter.get_static_pad("sink")) != Gst.PadLinkReturn.OK:
+                raise RuntimeError("Failed to link the camera's still output")
+            still_caps = self._rpi_still_caps(*still_size, self.processing_framerate)
+            capsfilter.set_property("caps", still_caps)
+            queue, valve, sink = build_still_branch(pipeline, "still")
+            if not capsfilter.link(queue):
+                raise RuntimeError("Failed to link the still branch")
+            photo_mode = None
+            if photo is not None:
+                photo_size = (photo.value[0], photo.value[1])
+                photo_mode = CameraMode(
+                    size=photo_size,
+                    caps=((capsfilter, self._rpi_still_caps(*photo_size, None)),),
+                    sensor_config=RPI_PHOTO_SENSOR_CONFIG,
+                )
+            return StillOutput(
+                pipeline=pipeline,
+                source=source,
+                valve=valve,
+                sink=sink,
+                still=CameraMode(
+                    size=still_size,
+                    caps=((capsfilter, still_caps),),
+                    sensor_config=RPI_STREAM_SENSOR_CONFIG,
+                ),
+                photo=photo_mode,
+                photo_settle_s=0.0,
+                logger=self._logger,
+            )
+        tee = self._still_tee
+        if tee is None or self._mjpeg_capsfilters is None:
+            return None
+        source_caps, limited_caps = self._mjpeg_capsfilters
+        queue, valve, sink = build_still_branch(pipeline, "still")
+        if not tee.link(queue):
+            raise RuntimeError("Failed to link the still branch")
+        photo_mode = None
+        # The switch is tried on Linux's V4L2 only; elsewhere the camera's
+        # start applies stored settings again.
+        if photo is not None and platform.system() == "Linux":
+            width, height, framerate, _ = photo.value
+            limited_rate = min(self.processing_framerate, framerate)
+            photo_mode = CameraMode(
+                size=(width, height),
+                caps=(
+                    (
+                        source_caps,
+                        Gst.Caps.from_string(
+                            f"image/jpeg,width={width},height={height},"
+                            f"framerate={framerate}/1"
+                        ),
+                    ),
+                    (
+                        limited_caps,
+                        Gst.Caps.from_string(
+                            f"image/jpeg,width={width},height={height},"
+                            f"framerate={limited_rate}/1"
+                        ),
+                    ),
+                ),
+            )
+        return StillOutput(
+            pipeline=pipeline,
+            source=source,
+            valve=valve,
+            sink=sink,
+            still=CameraMode(
+                size=self.resolution,
+                caps=(
+                    (source_caps, source_caps.get_property("caps")),
+                    (limited_caps, limited_caps.get_property("caps")),
+                ),
+            ),
+            photo=photo_mode,
+            photo_settle_s=USB_PHOTO_SETTLE_S,
+            logger=self._logger,
+        )
+
+    def _release_still_output(self) -> None:
+        """Forget the still output and what it was built from."""
+        output = self._still_output
+        self._still_output = None
+        self._camera_source = None
+        self._mjpeg_capsfilters = None
+        self._still_tee = None
+        if output is not None:
+            output.close()
+
+    @property
+    def still_size(self) -> Optional[tuple[int, int]]:
+        """Width and height of the camera's stills, or None without any."""
+        output = self._still_output
+        return None if output is None else output.still_size
+
+    @property
+    def photo_size(self) -> Optional[tuple[int, int]]:
+        """Width and height of the camera's photos, or None without any."""
+        output = self._still_output
+        return None if output is None else output.photo_size
+
+    def capture_still(self) -> bytes:
+        """Return a JPEG of the camera's next frame, at its still size.
+
+        The frame is exposed after the call, so a client that waited for the
+        robot to stand still gets a still picture.
+
+        Raises:
+            RuntimeError: The camera gives no stills, it is not running, or no
+                frame came in time.
+
+        """
+        with self._media_lock:
+            output = self._still_output
+            if output is None:
+                raise RuntimeError("This camera gives no stills")
+            return output.capture_still()
+
+    def capture_photo(self) -> bytes:
+        """Return a JPEG at the sensor's full resolution.
+
+        The camera switches its mode for the photo and back, without closing.
+        The stream keeps its caps and field and misses about half a second.
+
+        Raises:
+            RuntimeError: The camera takes no photos, it is not running, it
+                would not switch, or no frame came in time.
+
+        """
+        with self._media_lock:
+            output = self._still_output
+            if output is None:
+                raise RuntimeError("This camera takes no photos")
+            return output.capture_photo()
 
     def _build_v4l2_source(self, device_path: str) -> list[Gst.Element]:
         """Build source chain for Linux V4L2 USB camera.
@@ -1337,6 +1572,7 @@ class GstMediaServer:
             queue,
             videorate,
             limited_capsfilter,
+            *self._still_tee_for(camsrc, capsfilter, limited_capsfilter),
             *self._build_video_demand_gate(),
             jpegdec,
             videoscale,
@@ -1393,6 +1629,7 @@ class GstMediaServer:
             queue,
             videorate,
             limited_capsfilter,
+            *self._still_tee_for(camsrc, capsfilter, limited_capsfilter),
             *self._build_video_demand_gate(),
             jpegdec,
             videoscale,
@@ -1909,6 +2146,7 @@ class GstMediaServer:
             self._video_demand_selector = None
             self._video_camera_pad = None
             self._video_idle_pad = None
+            self._release_still_output()
             self._webrtcechoprobe = None
             # Include partially constructed playback pipelines after a failed
             # element creation, even if they never reached the peer registry.

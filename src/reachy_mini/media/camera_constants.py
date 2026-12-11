@@ -123,6 +123,17 @@ class CameraSpecs:
         pid (int): USB Product ID for identifying this camera model.
         focus_hold_position (int | None): Where the lens stands while its focus
             is held, in the camera's own focus units; None: where it stood.
+        still_resolution (CameraResolution | None): The frame the daemon gives
+            on request beside its stream (``GET /api/camera/still``); None:
+            the daemon gives none for this camera.
+        photo_resolution (CameraResolution | None): The camera's
+            full-resolution photo (``POST /api/camera/photo``); None: none.
+        sensor_size (tuple[int, int] | None): The sensor's width and height in
+            pixels, when the daemon chooses which part of it the frames show.
+        sensor_field (tuple[int, int, int, int] | None): The part of the
+            sensor every frame shows (stream, still and photo alike), as x, y,
+            width and height in the sensor's pixels; None: the camera's own
+            modes decide, as the resolutions' crop factors say.
         K (npt.NDArray[np.float64]): 3x3 camera intrinsic matrix containing focal
             lengths and principal point coordinates.
         D (npt.NDArray[np.float64]): 5-element array containing distortion coefficients
@@ -161,6 +172,10 @@ class CameraSpecs:
     vid = 0
     pid = 0
     focus_hold_position: ClassVar[int | None] = None
+    still_resolution: ClassVar[CameraResolution | None] = None
+    photo_resolution: ClassVar[CameraResolution | None] = None
+    sensor_size: ClassVar[tuple[int, int] | None] = None
+    sensor_field: ClassVar[tuple[int, int, int, int] | None] = None
     K: npt.NDArray[np.float64] = field(default_factory=lambda: np.eye(3))
     D: npt.NDArray[np.float64] = field(default_factory=lambda: np.zeros((5,)))
 
@@ -217,6 +232,15 @@ class ReachyMiniLiteCamSpecs(CameraSpecs):
     # 300, 90 at 650 and under 130 at 0, 150, 850 and 1023 (one camera,
     # 2026-12-08).
     focus_hold_position: ClassVar[int | None] = 470
+    # Its 1080p and 2160p modes show the sensor's full width, cropped to 16:9
+    # top and bottom: the still is the camera's own 1080p frame and the photo
+    # its 2160p one, with the same field (2026-12-10).
+    still_resolution: ClassVar[CameraResolution | None] = (
+        CameraResolution.R1920x1080at60fps
+    )
+    photo_resolution: ClassVar[CameraResolution | None] = (
+        CameraResolution.R3840x2160at30fps
+    )
     # K = np.array(
     # [
     # [821.515, 0.0, 962.241],
@@ -257,6 +281,14 @@ class ReachyMiniWirelessCamSpecs(ReachyMiniLiteCamSpecs):
     name = "wireless"
     # A CSI camera: libcamera leaves its lens alone unless asked to focus.
     focus_hold_position = None
+    # The IMX708 wide: the daemon pins its 2304x1296 mode, the whole sensor
+    # binned, so every frame shows the lens's full field. The still comes from
+    # the image signal processor's second output and the photo from the
+    # sensor's full resolution, with the same field.
+    still_resolution = CameraResolution.R1920x1080at30fps
+    photo_resolution = CameraResolution.R4608x2592at10fps
+    sensor_size = (4608, 2592)
+    sensor_field = (0, 0, 4608, 2592)
     available_resolutions = [
         CameraResolution.R1280x720at30fps,  # Default for H264 Level 3.1 (Safari/WebKit)
         CameraResolution.R1920x1080at30fps,

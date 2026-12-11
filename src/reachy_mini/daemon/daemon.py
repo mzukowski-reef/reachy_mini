@@ -10,6 +10,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from threading import Event, RLock, Thread
 from typing import Any, Optional
@@ -30,6 +31,24 @@ from .backend.robot import RobotBackend
 
 # Central signaling relay for WebRTC (optional)
 _central_relay_task: Optional[asyncio.Task[Any]] = None
+
+
+@dataclass(frozen=True)
+class CameraFrames:
+    """Sizes of the frames the daemon's camera gives.
+
+    Attributes:
+        stream: The shared stream's width and height.
+        stream_fps: The shared stream's frame rate.
+        still: A still's width and height, or None when it gives none.
+        photo: A photo's width and height, or None when it takes none.
+
+    """
+
+    stream: tuple[int, int]
+    stream_fps: int
+    still: Optional[tuple[int, int]]
+    photo: Optional[tuple[int, int]]
 
 
 class Daemon:
@@ -153,6 +172,45 @@ class Daemon:
             if self._media_server is None or self._media_released:
                 raise RuntimeError("The daemon has no camera")
             self._media_server.release_camera_focus()
+
+    def capture_still(self) -> bytes:
+        """Return a JPEG of the camera's next frame, at its still size.
+
+        Raises:
+            RuntimeError: The daemon has no camera, it gives no stills, or no
+                frame came in time.
+
+        """
+        with self._media_lifecycle_lock:
+            if self._media_server is None or self._media_released:
+                raise RuntimeError("The daemon has no camera")
+            return self._media_server.capture_still()
+
+    def capture_photo(self) -> bytes:
+        """Return a JPEG at the camera's full resolution.
+
+        Raises:
+            RuntimeError: The daemon has no camera, it takes no photos, it
+                would not switch, or no frame came in time.
+
+        """
+        with self._media_lifecycle_lock:
+            if self._media_server is None or self._media_released:
+                raise RuntimeError("The daemon has no camera")
+            return self._media_server.capture_photo()
+
+    def camera_frames(self) -> Optional[CameraFrames]:
+        """Return the sizes of the frames the camera gives, or None without one."""
+        with self._media_lifecycle_lock:
+            server = self._media_server
+            if server is None or self._media_released:
+                return None
+            return CameraFrames(
+                stream=server.processing_resolution,
+                stream_fps=server.processing_framerate,
+                still=server.still_size,
+                photo=server.photo_size,
+            )
 
     @property
     def media_released(self) -> bool:

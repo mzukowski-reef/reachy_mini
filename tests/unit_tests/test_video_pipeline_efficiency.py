@@ -29,6 +29,7 @@ def _make_server(monkeypatch) -> GstMediaServer:  # type: ignore[no-untyped-def]
     server.camera_specs = ReachyMiniLiteCamSpecs()
     server._resolution = server.camera_specs.default_resolution
     server._video_ipc_enabled = True
+    server._camera_auto_exposure_priority = False
     server._video_consumers = set()
     server._video_consumers_lock = Lock()
     server._video_demand_gate = None
@@ -57,6 +58,7 @@ def test_v4l2_drops_compressed_frames_before_jpeg_decode(monkeypatch) -> None:  
         "queue",
         "videorate",
         "capsfilter",
+        "tee",
         "jpegdec",
         "videoscale",
         "videoconvert",
@@ -77,7 +79,8 @@ def test_v4l2_drops_compressed_frames_before_jpeg_decode(monkeypatch) -> None:  
     limited_caps = elements[4].get_property("caps").to_string()
     assert "image/jpeg" in limited_caps
     assert "framerate=(fraction)15/1" in limited_caps
-    decoder = elements[5]
+    assert elements[5].get_name() == "still_tee"
+    decoder = elements[6]
     assert decoder.get_property("qos") is True
 
 
@@ -280,7 +283,7 @@ def test_ipc_client_does_not_upscale_to_camera_default() -> None:
     client._configure_video_sink_caps()
 
     caps = client._appsink_video.get_property("caps").to_string()
-    assert caps == "video/x-raw, format=(string)BGR"
+    assert caps == "video/x-raw, format=(string){ NV12, I420, BGR }"
 
 
 def test_video_pipeline_omits_disabled_ipc_branch(monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -326,12 +329,13 @@ def test_webrtc_demand_gate_wraps_expensive_jpeg_processing(monkeypatch) -> None
         "queue",
         "videorate",
         "capsfilter",
+        "tee",
         "valve",
         "jpegdec",
         "videoscale",
         "videoconvert",
     ]
-    gate = elements[5]
+    gate = elements[6]
     assert gate.get_property("drop") is True
 
     server._set_video_consumer_active("peer-a", active=True)

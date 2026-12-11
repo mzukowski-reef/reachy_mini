@@ -18,6 +18,9 @@ The daemon starts its media pipeline automatically unless the `--no-media` flag 
 2. Opens the audio device (platform-aware: PulseAudio, ALSA, WASAPI, CoreAudio).
 3. Feeds both into a WebRTC server (`webrtcsink`) for remote streaming.
 4. Exposes raw camera frames via a local IPC endpoint (`unixfdsink` on Linux/macOS, `win32ipcvideosink` on Windows). The IPC feed is served at a capped framerate (10 fps) below the capture rate: local vision clients convert every frame they are served, so the cap keeps on-device CPU low regardless of the camera mode.
+5. Takes stills and photos from the camera beside the stream (see [Stills and photos](#stills-and-photos)).
+
+The IPC frames are NV12 on Reachy Mini, straight from the image signal processor's memory, and BGR on the other platforms. `mini.media.get_frame()` returns BGR either way: the client converts NV12 itself, with OpenCV when it is installed (under half a millisecond for 480x270 on Reachy Mini's CM4) or with NumPy. `mini.media.get_frame_raw()` returns the frame as the daemon shares it (`RawFrame`: format, size and tightly packed pixels), for clients that pass frames on.
 
 The capture mode and the shared processing stream are intentionally separate. By default, the daemon converts the native camera feed to `1280x720@15fps` before the IPC and WebRTC branches. On MJPEG cameras, excess compressed frames are discarded before JPEG decoding to avoid paying the CPU cost for frames no consumer will receive.
 
@@ -31,7 +34,7 @@ reachy-mini-daemon
 
 Both local and WebRTC clients preserve the negotiated stream dimensions and expose camera intrinsics scaled to the received frame size. Requested values above the native capture dimensions or framerate are clamped to the capture mode.
 
-When every media consumer connects through WebRTC, disable the unused raw-video IPC branch to avoid its I420-to-BGR conversion and shared-memory traffic:
+When every media consumer connects through WebRTC, disable the unused raw-video IPC branch to avoid its colour conversion and shared-memory traffic:
 
 ```bash
 reachy-mini-daemon --no-video-ipc
@@ -46,6 +49,16 @@ consumer switches the selector to the camera stream; after the last consumer
 disconnects, it switches back to idle video and gates the camera processing.
 With video IPC enabled, the shared stream remains active because local
 consumers are not represented by WebRTC sessions.
+
+#### Stills and photos
+
+The stream is small to keep vision cheap; a client that needs more detail asks the daemon for a picture instead of raising the stream's size:
+
+- `GET /api/camera/still` returns a JPEG from the camera's larger output, 1920x1080 on both robots, exposed after the request arrived. It costs no stream frames: the still branch stays closed between requests. On Reachy Mini Lite it is the camera's own MJPEG frame, passed through.
+- `POST /api/camera/photo` switches the camera to its full-resolution mode (4608x2592 on Reachy Mini, 3840x2160 on Reachy Mini Lite) without closing it, so exposure and white balance carry over, takes one JPEG and switches back. The stream's caps never change; it pauses while the camera switches (about 0.35 s and 0.2 s on Reachy Mini).
+- `GET /api/camera/specs` tells the sizes: `stream`, `still` and `photo`, and the part of the sensor every picture shows (`sensor_field`).
+
+Both answer 409 with the reason when the camera cannot give one (no camera, media released, a platform without the mode). Reachy Mini's camera uses its whole sensor in every mode, the stream included: the 2304x1296 binned mode is pinned, where libcamera would otherwise pick a mode that sees only the middle two thirds of the lens's field.
 
 [![Reachy Mini Media Daemon](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/reachymini_media_daemon.png)]()
 
