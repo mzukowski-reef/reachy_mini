@@ -1956,6 +1956,66 @@
         }
       }
     },
+    "/api/motors/head-profile": {
+      "post": {
+        "summary": "Set Head Motion Profile",
+        "description": "Have the six head motors reach each new goal through `profile` and verify it.\n\nThe daemon sends the head a goal each control tick, now and then late; stiff\nmotors take each at once, which shows as a stutter. A time profile a little\nlonger than the longest gap between goals carries the head through them at\nan even pace.",
+        "operationId": "set_head_motion_profile_api_motors_head_profile_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MotionProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MotionProfile"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Reset Head Motion Profile",
+        "description": "Have the six head motors take each new goal at once again.",
+        "operationId": "reset_head_motion_profile_api_motors_head_profile_delete",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object",
+                  "title": "Response Reset Head Motion Profile Api Motors Head Profile Delete"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/move/running": {
       "get": {
         "summary": "Get Running Moves",
@@ -3760,6 +3820,55 @@
         ],
         "title": "MockupSimBackendStatus",
         "description": "Status of the MockupSim backend."
+      },
+      "MotionProfile": {
+        "properties": {
+          "profile_type": {
+            "$ref": "#/components/schemas/MotionProfileType"
+          },
+          "duration": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 32.737,
+                "minimum": 0.001
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration"
+          },
+          "acceleration_duration": {
+            "anyOf": [
+              {
+                "type": "number",
+                "maximum": 32.737,
+                "minimum": 0.001
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Acceleration Duration"
+          }
+        },
+        "type": "object",
+        "required": [
+          "profile_type"
+        ],
+        "title": "MotionProfile",
+        "description": "Time-based XL330 position profile: how a motor reaches each new goal.\n\n``duration`` and ``acceleration_duration`` are expressed in seconds and\nquantized to the XL330's millisecond registers when sent to hardware."
+      },
+      "MotionProfileType": {
+        "type": "string",
+        "enum": [
+          "step",
+          "rectangular",
+          "trapezoidal"
+        ],
+        "title": "MotionProfileType",
+        "description": "Selectable XL330 position-profile shapes."
       },
       "MotorControlMode": {
         "type": "string",

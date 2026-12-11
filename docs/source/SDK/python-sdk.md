@@ -112,6 +112,48 @@ a motor stays stuck short of its goal while the integral builds up, then jumps
 past it. Stiff motors push harder on a head that is held or rests on the
 housing: keep them for moves known to be free of it.
 
+### Head motion profile
+
+The daemon sends the head a goal each control tick (20 ms), now and then late
+when the computer is busy. Soft motors smooth these steps out; stiff ones take
+each goal at once, stop at a late one and jump at the next, which shows as a
+stutter. A time profile has the six motors reach each goal over a ramp:
+
+```python
+from reachy_mini import HeadMotorGains, MotionProfile
+
+mini.set_head_motor_gains(HeadMotorGains(p=1600), seconds=0.5)
+mini.set_head_motion_profile(MotionProfile.rectangular(duration=0.08))
+try:
+    ...  # a move on stiff motors
+finally:
+    mini.reset_head_motion_profile()
+    mini.reset_head_motor_gains(seconds=0.5)
+```
+
+A new goal starts a new ramp from where the motor's last one has got to, so a
+rectangular profile a little longer than the longest gap between goals carries
+the head through a late goal at an even pace, a ramp behind its goals; at a
+stop it stands where it would have.
+
+Measured on one wireless robot with P=1600, the head shifting 44 mm to the
+side in 1 s while the computer was busy: its accelerometer read peaks of 3.3
+to 3.8 m/s² with each goal taken at once and 2.0 to 2.1 m/s² with an 80 ms
+rectangular profile, and a shake (its part faster than about 5 Hz) of 0.79 to
+0.83 against 0.45 to 0.46 m/s² RMS, near the 0.39 it shows when the computer
+is idle. A longer ramp smooths a little more and arrives later: 100 ms after the
+move's end the joints stood 0.35° from their stop with 80 ms and 0.9° with
+120 ms. Trapezoidal profiles of the same length shook more than rectangular
+ones. A damping gain (D=400) did not help on its own.
+
+Whether a motor's profile counts in time or in speed is a Drive Mode bit kept
+in its EEPROM, which takes writes only with the torque off. The daemon writes
+it for the head motors when it starts with them off (it stops with them off
+after putting the robot to sleep), and the bit stays; a daemon started with the
+head standing on motors that lack it answers 409 until a start with the motors
+off. The profile itself is a volatile XL330 RAM setting: a daemon start brings
+the step (each goal at once) back.
+
 ## Sensors & Media
 
 The media architecture is described in detail in the [Media Architecture](media-architecture.md) section. Although accesssing audio and video from the SDK is similar across Reachy Mini versions, the underlying implementation differs.

@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from reachy_mini.io.protocol import (
     AntennaMotorGainsPair,
     HeadMotorGains,
+    MotionProfile,
     MotorControlMode,
 )
 
@@ -88,3 +89,31 @@ def reset_head_motor_gains(
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"status": "head motor gains are the configured ones"}
+
+
+@router.post("/head-profile")
+def set_head_motion_profile(
+    profile: MotionProfile,
+    backend: Backend = Depends(get_backend),
+) -> MotionProfile:
+    """Have the six head motors reach each new goal through `profile` and verify it.
+
+    The daemon sends the head a goal each control tick, now and then late; stiff
+    motors take each at once, which shows as a stutter. A time profile a little
+    longer than the longest gap between goals carries the head through them at
+    an even pace.
+    """
+    try:
+        backend.set_head_motion_profile(profile)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return profile
+
+
+@router.delete("/head-profile")
+def reset_head_motion_profile(
+    backend: Backend = Depends(get_backend),
+) -> dict[str, str]:
+    """Have the six head motors take each new goal at once again."""
+    backend.reset_head_motion_profile()
+    return {"status": "head motors take each goal at once"}
