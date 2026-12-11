@@ -7,8 +7,8 @@ from reachy_mini.io.protocol import (
     AntennaMotionProfile,
     AntennaMotorGains,
     AntennaMotorGainsPair,
-    HeadMotorGains,
     AntennaProfileType,
+    HeadMotorGains,
     MotionProfile,
     MotionProfileType,
 )
