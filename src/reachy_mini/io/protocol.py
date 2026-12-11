@@ -48,12 +48,16 @@ class MotorControlMode(str, Enum):
     GravityCompensation = "gravity_compensation"
 
 
-class AntennaProfileType(str, Enum):
-    """Selectable XL330 position-profile shapes for an antenna motor."""
+class MotionProfileType(str, Enum):
+    """Selectable XL330 position-profile shapes."""
 
     STEP = "step"
     RECTANGULAR = "rectangular"
     TRAPEZOIDAL = "trapezoidal"
+
+
+# The antennas' name for it, from before the head motors had profiles too.
+AntennaProfileType = MotionProfileType
 
 
 ProfileSeconds = Annotated[
@@ -98,8 +102,8 @@ class HeadMotorGains(BaseModel):
     d: MotorGainValue = 0
 
 
-class AntennaMotionProfile(BaseModel):
-    """Time-based position profile for one antenna motor.
+class MotionProfile(BaseModel):
+    """Time-based XL330 position profile: how a motor reaches each new goal.
 
     ``duration`` and ``acceleration_duration`` are expressed in seconds and
     quantized to the XL330's millisecond registers when sent to hardware.
@@ -107,14 +111,14 @@ class AntennaMotionProfile(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    profile_type: AntennaProfileType
+    profile_type: MotionProfileType
     duration: ProfileSeconds | None = None
     acceleration_duration: ProfileSeconds | None = None
 
     @model_validator(mode="after")
     def validate_timing(self) -> Self:
         """Reject timing combinations that the XL330 cannot represent."""
-        if self.profile_type is AntennaProfileType.STEP:
+        if self.profile_type is MotionProfileType.STEP:
             if self.duration is not None or self.acceleration_duration is not None:
                 raise ValueError("step profiles do not accept timing parameters")
             return self
@@ -122,7 +126,7 @@ class AntennaMotionProfile(BaseModel):
         if self.duration is None:
             raise ValueError(f"{self.profile_type.value} profiles require duration")
 
-        if self.profile_type is AntennaProfileType.RECTANGULAR:
+        if self.profile_type is MotionProfileType.RECTANGULAR:
             if self.acceleration_duration is not None:
                 raise ValueError(
                     "rectangular profiles do not accept acceleration_duration"
@@ -150,13 +154,13 @@ class AntennaMotionProfile(BaseModel):
     @classmethod
     def step(cls) -> Self:
         """Create an unprofiled step command."""
-        return cls(profile_type=AntennaProfileType.STEP)
+        return cls(profile_type=MotionProfileType.STEP)
 
     @classmethod
     def rectangular(cls, *, duration: float) -> Self:
         """Create a constant-velocity rectangular profile."""
         return cls(
-            profile_type=AntennaProfileType.RECTANGULAR,
+            profile_type=MotionProfileType.RECTANGULAR,
             duration=duration,
         )
 
@@ -169,10 +173,14 @@ class AntennaMotionProfile(BaseModel):
     ) -> Self:
         """Create a trapezoidal profile with symmetric acceleration ramps."""
         return cls(
-            profile_type=AntennaProfileType.TRAPEZOIDAL,
+            profile_type=MotionProfileType.TRAPEZOIDAL,
             duration=duration,
             acceleration_duration=acceleration_duration,
         )
+
+
+# The antennas' name for it, from before the head motors had profiles too.
+AntennaMotionProfile = MotionProfile
 
 
 class DaemonState(str, Enum):

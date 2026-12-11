@@ -6,12 +6,13 @@ daemon:
 * **Linux / macOS**: Unix domain socket via ``unixfdsrc``
 * **Windows**: Win32 named shared memory via ``win32ipcvideosrc``
 
-A ``v4l2convert`` (hardware-accelerated on RPi) or ``videoconvert``
-(software fallback) element converts the daemon's native frame format
-to BGR before the appsink, so the reader works regardless of what
-format the daemon sends (YUY2 from RPi libcamerasrc, BGR from Lite
-v4l2src, I420 from simulation, etc.).  When the daemon already sends
-BGR the converter runs in passthrough mode (zero-copy).
+The reader takes the frames as the daemon shares them: NV12 from the
+wireless robot's camera, BGR from the other platforms.  ``read_raw`` hands
+them on untouched, for a client that forwards frames; ``read`` converts
+them to BGR in Python (see ``raw_frames``), which costs less than a
+GStreamer converter on the robot's CM4.  A ``videoconvert`` before the
+appsink only passes those two formats through; it converts any other an
+older daemon sends (YUY2) to one of them.
 
 This backend is used by the ``LOCAL`` media backend when the SDK client
 runs on the same machine as the daemon.  It avoids the overhead of WebRTC
@@ -58,9 +59,10 @@ from reachy_mini.media.camera_constants import (
     ReachyMiniLiteCamSpecs,
 )
 from reachy_mini.media.gstreamer_utils import (
-    get_video_sample,
+    get_raw_video_frame,
     handle_default_bus_message,
 )
+from reachy_mini.media.raw_frames import RawFrame
 
 try:
     import gi
@@ -77,16 +79,15 @@ from gi.repository import GLib, Gst, GstApp  # noqa: E402
 
 
 class GStreamerCamera(CameraBase):
-    """Camera that reads BGR frames from the daemon's local IPC endpoint.
+    """Camera that reads frames from the daemon's local IPC endpoint.
 
-    The WebRTC daemon exposes BGR camera frames via a local IPC mechanism:
+    The daemon shares camera frames via a local IPC mechanism:
 
     * Linux / macOS: ``unixfdsink`` / ``unixfdsrc`` (Unix domain socket)
     * Windows: ``win32ipcvideosink`` / ``win32ipcvideosrc`` (shared memory)
 
-    Since the daemon's IPC branch already converts to BGR, the reader
-    pipeline is simply ``source → queue → appsink`` with no extra
-    conversion.
+    The reader pipeline is ``source → queue → videoconvert → appsink``;
+    the converter passes NV12, I420 and BGR through untouched.
 
     Attributes:
         camera_specs: Camera specifications (resolutions, intrinsics, …).
@@ -154,20 +155,22 @@ class GStreamerCamera(CameraBase):
             self.open()
 
     def _configure_video_sink_caps(self) -> None:
-        """Request BGR without rescaling the daemon's negotiated stream."""
+        """Take NV12, I420 or BGR without rescaling the daemon's stream."""
         self._appsink_video.set_property(
-            "caps", Gst.Caps.from_string("video/x-raw,format=BGR")
+            "caps",
+            Gst.Caps.from_string("video/x-raw,format=(string){ NV12, I420, BGR }"),
         )
 
     def _build_ipc_source(self) -> None:
         """Build the IPC source pipeline for the current platform.
 
-        Pipeline: ``source → queue → v4l2convert/videoconvert → appsink``
+        Pipeline: ``source → queue → videoconvert → appsink``
 
-        The converter ensures BGR output regardless of the daemon's native
-        format.  ``v4l2convert`` is preferred (hardware-accelerated on RPi);
-        ``videoconvert`` is the software fallback.  When the daemon already
-        sends BGR the converter runs in passthrough mode (zero-copy).
+        The daemon shares NV12 or BGR, which ``videoconvert`` passes through
+        untouched; it converts any other format an older daemon sends.  The
+        hardware ``v4l2convert`` the reader used before took 6.9% of the
+        wireless robot's CPU for YUY2 and 12.1% for I420 at 12 fps, where
+        converting in Python with OpenCV takes 0.5%.
         """
         if platform.system() == "Windows":
             camsrc = Gst.ElementFactory.make("win32ipcvideosrc")
@@ -191,17 +194,7 @@ class GStreamerCamera(CameraBase):
         if queue is None:
             raise RuntimeError("Failed to create GStreamer queue element")
 
-        # Prefer v4l2convert (hardware-accelerated on RPi), fall back to
-        # videoconvert (software) on other platforms.
-        try:
-            convert = Gst.ElementFactory.make("v4l2convert")
-        except Exception:
-            convert = None
-        if convert is None:
-            self.logger.debug(
-                "v4l2convert not available, falling back to videoconvert."
-            )
-            convert = Gst.ElementFactory.make("videoconvert")
+        convert = Gst.ElementFactory.make("videoconvert")
         if convert is None:
             raise RuntimeError("Failed to create video converter element")
 
@@ -265,12 +258,24 @@ class GStreamerCamera(CameraBase):
             or ``None`` if no frame is available within the timeout.
 
         """
-        sample = get_video_sample(self._appsink_video, self.logger)
-        if sample is None:
+        frame = self.read_raw()
+        if frame is None:
             return None
-        data, width, height = sample
-        self._update_stream_resolution(width, height)
-        return np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3))
+        return frame.to_bgr()
+
+    def read_raw(self) -> Optional[RawFrame]:
+        """Pull the latest frame as the daemon shares it (NV12 or BGR).
+
+        Returns:
+            The frame, or ``None`` if no frame is available within the
+            timeout.
+
+        """
+        frame = get_raw_video_frame(self._appsink_video, self.logger)
+        if frame is None:
+            return None
+        self._update_stream_resolution(frame.width, frame.height)
+        return frame
 
     def close(self) -> None:
         """Stop the pipeline and release resources."""

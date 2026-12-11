@@ -330,3 +330,40 @@ def test_drive_mode_setup_preserves_each_antennas_prior_torque_state() -> None:
     backend.c.disable_torque_on_ids.assert_called_once_with([17])
     backend.c.enable_torque_on_ids.assert_called_once_with([17])
     assert torque_states == {17: 1, 18: 0}
+
+
+def test_drive_mode_setup_reads_registers_as_the_robot_gives_them() -> None:
+    """The robot's motor controller gives register reads as bytes, not lists."""
+    backend = _hardware_free_robot_backend()
+    backend.c.get_last_position.return_value.antennas = [-0.4, 0.4]
+    drive_modes = {17: 0b0001, 18: 0b0001}
+    torque_enabled = True
+
+    def write_raw(motor_id: int, address: int, data: list[int]) -> None:
+        if address == 10:
+            drive_modes[motor_id] = data[0]
+
+    def disable_torque(_ids: list[int]) -> None:
+        nonlocal torque_enabled
+        torque_enabled = False
+
+    def enable_torque(_ids: list[int]) -> None:
+        nonlocal torque_enabled
+        torque_enabled = True
+
+    def read_raw(motor_id: int, address: int, length: int) -> bytes:
+        if address == 10:
+            return bytes([drive_modes[motor_id]])
+        if address == 64:
+            return bytes([int(torque_enabled)])
+        return bytes(length)
+
+    backend.c.async_write_raw_bytes.side_effect = write_raw
+    backend.c.async_read_raw_bytes.side_effect = read_raw
+    backend.c.disable_torque_on_ids.side_effect = disable_torque
+    backend.c.enable_torque_on_ids.side_effect = enable_torque
+
+    backend._configure_antenna_time_profiles()
+
+    assert drive_modes == {17: 0b0101, 18: 0b0101}
+    assert torque_enabled

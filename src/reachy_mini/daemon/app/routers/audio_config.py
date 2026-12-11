@@ -8,6 +8,11 @@ way for a remote (LAN or WebRTC) consumer to tune the audio board.
 Each request opens a short-lived ReSpeaker USB handle, runs the call,
 and closes — same pattern as `AudioBase.apply_audio_config`. The USB
 control endpoints are stateless, so no shared handle is needed.
+
+The routes are plain functions: FastAPI runs them in its thread pool, so
+the USB transfers (an apply writes, settles and reads back each parameter,
+about 0.12 s apiece) do not hold the daemon's event loop, which serves the
+robot's other requests meanwhile.
 """
 
 import logging
@@ -52,7 +57,7 @@ class ReadAudioParameterResponse(BaseModel):
 
 
 @router.post("/apply")
-async def apply_audio_config(req: ApplyAudioConfigRequest) -> ApplyAudioConfigResponse:
+def apply_audio_config(req: ApplyAudioConfigRequest) -> ApplyAudioConfigResponse:
     """Write a batch of XVF3800 parameters and optionally verify them."""
     respeaker = init_respeaker_usb()
     if respeaker is None:
@@ -73,7 +78,7 @@ async def apply_audio_config(req: ApplyAudioConfigRequest) -> ApplyAudioConfigRe
 
 
 @router.get("/parameter/{name}")
-async def read_audio_parameter(name: str) -> ReadAudioParameterResponse:
+def read_audio_parameter(name: str) -> ReadAudioParameterResponse:
     """Read a single XVF3800 parameter by name."""
     respeaker = init_respeaker_usb()
     if respeaker is None:

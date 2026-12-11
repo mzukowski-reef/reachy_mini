@@ -25,6 +25,7 @@ from reachy_mini.media.camera_constants import (
 )
 from reachy_mini.media.camera_utils import intrinsics_for_size, scale_intrinsics
 from reachy_mini.media.gstreamer_utils import get_sample
+from reachy_mini.media.raw_frames import RawFrame
 
 try:
     import gi
@@ -194,6 +195,24 @@ class CameraBase(ABC):
 
         """
         ...
+
+    def read_raw(self) -> Optional[RawFrame]:
+        """Pull the latest frame in the format the camera delivers it.
+
+        Backends that receive YUV frames (the local IPC reader on the wireless
+        robot) override this to hand frames on without converting them;
+        this default wraps `read`'s BGR frame.
+        """
+        frame = self.read()
+        if frame is None:
+            return None
+        height, width = frame.shape[:2]
+        return RawFrame(
+            format="BGR",
+            width=width,
+            height=height,
+            data=np.ascontiguousarray(frame, dtype=np.uint8).tobytes(),
+        )
 
     def read_jpeg(self) -> Optional[bytes]:
         """Return the latest frame as JPEG bytes, or ``None`` if unavailable.

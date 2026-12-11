@@ -32,6 +32,7 @@ import numpy as np
 import numpy.typing as npt
 
 from reachy_mini.media.camera_constants import CameraSpecs
+from reachy_mini.media.raw_frames import RawFrame
 from reachy_mini.motion.head_wobbler import SpeechOffsets
 
 
@@ -166,7 +167,9 @@ class MediaManager:
                 try:
                     self._init_camera(log_level, camera_specs)
                 except Exception as e:
-                    self.logger.warning(f"Camera init failed, continuing without camera: {e}")
+                    self.logger.warning(
+                        f"Camera init failed, continuing without camera: {e}"
+                    )
                 self._init_audio(log_level)
             case MediaBackend.WEBRTC:
                 self.logger.info("Using WebRTC streaming backend.")
@@ -253,6 +256,21 @@ class MediaManager:
             self.logger.warning("Camera is not initialized.")
             return None
         return self.camera.read()
+
+    def get_frame_raw(self) -> Optional[RawFrame]:
+        """Get a frame from the camera as it comes, without converting it.
+
+        The local reader on the wireless robot delivers NV12, the other
+        backends BGR. A client that forwards frames saves the conversion.
+
+        Returns:
+            The frame, or ``None`` if the camera is not available.
+
+        """
+        if self.camera is None:
+            self.logger.warning("Camera is not initialized.")
+            return None
+        return self.camera.read_raw()
 
     def get_frame_jpeg(self) -> Optional[bytes]:
         """Get the current camera frame as JPEG bytes, or ``None`` if unavailable."""
@@ -401,7 +419,9 @@ class MediaManager:
         from reachy_mini.media.audio_gstreamer import GStreamerAudio
 
         if not isinstance(self.audio, GStreamerAudio):
-            self.logger.warning("Head wobbling is only supported with the LOCAL audio backend.")
+            self.logger.warning(
+                "Head wobbling is only supported with the LOCAL audio backend."
+            )
             return
         self.audio.enable_wobbling(callback)
 

@@ -25,6 +25,7 @@ from reachy_mini.io.protocol import (
     AntennaProfileType,
     HeadMotorGains,
     ImuDataMsg,
+    MotionProfile,
     MotorControlMode,
     RobotBackendStatus,
 )
@@ -144,6 +145,7 @@ class RobotBackend(Backend):
             | None
         ) = None
         self._configure_antenna_time_profiles()
+        self._head_time_profiles = self._configure_head_time_profiles()
 
         if hardware_error_check_frequency <= 0:
             raise ValueError(
@@ -349,6 +351,14 @@ class RobotBackend(Backend):
         self.c = None
         super().close()
 
+    def _read_registers(self, motor_id: int, address: int, length: int) -> list[int]:
+        """Read `length` bytes of a motor's registers from `address`, as ints.
+
+        The motor controller gives them as bytes or as a list, by its build.
+        """
+        assert self.c is not None, "Motor controller not initialized or already closed."
+        return list(self.c.async_read_raw_bytes(motor_id, address, length))
+
     def _antenna_motor_ids(self) -> tuple[int, int]:
         """Return right and left antenna IDs without relying on fixed numbers."""
         return self.name2id["right_antenna"], self.name2id["left_antenna"]
@@ -538,11 +548,7 @@ class RobotBackend(Backend):
             if restore_torque_ids:
                 self.c.disable_torque_on_ids(restore_torque_ids)
                 for motor_id in changed_ids:
-                    torque = self.c.async_read_raw_bytes(
-                        motor_id,
-                        _TORQUE_ENABLE_ADDRESS,
-                        1,
-                    )
+                    torque = self._read_registers(motor_id, _TORQUE_ENABLE_ADDRESS, 1)
                     if torque != [0]:
                         raise RuntimeError(
                             f"Could not disable antenna motor {motor_id} before changing Drive Mode"
@@ -555,11 +561,7 @@ class RobotBackend(Backend):
                     _DRIVE_MODE_ADDRESS,
                     [updated],
                 )
-                verified = self.c.async_read_raw_bytes(
-                    motor_id,
-                    _DRIVE_MODE_ADDRESS,
-                    1,
-                )
+                verified = self._read_registers(motor_id, _DRIVE_MODE_ADDRESS, 1)
                 if verified != [updated]:
                     raise RuntimeError(
                         f"Could not enable time-based profiles for antenna motor {motor_id}"
@@ -585,6 +587,101 @@ class RobotBackend(Backend):
                         _TORQUE_ENABLE_ADDRESS,
                         1,
                     )
+
+    def _configure_head_time_profiles(self) -> bool:
+        """Have the six head motors count their profiles in time, at a step.
+
+        Whether a motor's profile counts in time or in speed is a Drive Mode
+        bit kept in its EEPROM, which takes writes only with the motor's torque
+        off: on a head standing on its motors it would drop. A start that finds
+        the bit missing there leaves it so, and the head's profiles stay
+        unavailable until a start with the motors off (the daemon stops with
+        them off after putting the robot to sleep); once written, the bit
+        stays. The profile registers are RAM that outlives a daemon: they start
+        at a step, which takes each goal at once whatever the profiles count in.
+
+        Returns:
+            Whether the head's motion profile can be set.
+
+        """
+        assert self.c is not None, "Motor controller not initialized or already closed."
+
+        try:
+            self._write_head_motion_profile(MotionProfile.step())
+            ids = [self.name2id[name] for name in self._head_motor_names()]
+            drive_modes = {
+                motor_id: self._read_registers(motor_id, _DRIVE_MODE_ADDRESS, 1)[0]
+                for motor_id in ids
+            }
+            missing = [
+                motor_id
+                for motor_id in ids
+                if not drive_modes[motor_id] & _TIME_BASED_PROFILE_BIT
+            ]
+            if not missing:
+                return True
+            holding = [
+                motor_id
+                for motor_id in missing
+                if self._read_registers(motor_id, _TORQUE_ENABLE_ADDRESS, 1) != [0]
+            ]
+            if holding:
+                self.logger.warning(
+                    f"Head motors {holding} hold the head, so their profiles stay "
+                    "counted in speed: start the daemon once with the motors off "
+                    "to set the head's motion profile."
+                )
+                return False
+            for motor_id in missing:
+                updated = drive_modes[motor_id] | _TIME_BASED_PROFILE_BIT
+                self.c.async_write_raw_bytes(motor_id, _DRIVE_MODE_ADDRESS, [updated])
+                verified = self._read_registers(motor_id, _DRIVE_MODE_ADDRESS, 1)
+                if verified != [updated]:
+                    raise RuntimeError(
+                        f"Could not enable time-based profiles for head motor {motor_id}"
+                    )
+        except RuntimeError as exc:
+            self.logger.error(f"Head motion profiles unavailable: {exc}")
+            return False
+        self.logger.info(f"Head motors {missing} now count their profiles in time.")
+        return True
+
+    def set_head_motion_profile(self, profile: MotionProfile) -> None:
+        """Write and verify the motion profile of the six head motors."""
+        if not self._head_time_profiles:
+            raise RuntimeError(
+                "The head motors count their profiles in speed: start the daemon "
+                "once with the motors off to set the head's motion profile."
+            )
+        self._write_head_motion_profile(profile)
+        self.logger.info(f"Applied head motion profile: {profile.model_dump()}")
+
+    def reset_head_motion_profile(self) -> None:
+        """Have the six head motors take each goal at once again and verify it."""
+        self._write_head_motion_profile(MotionProfile.step())
+        self.logger.info("Head motors take each goal at once again.")
+
+    def _write_head_motion_profile(self, profile: MotionProfile) -> None:
+        assert self.c is not None, "Motor controller not initialized or already closed."
+
+        # Profile Acceleration (108) and Profile Duration (112) are next to
+        # each other: one write leaves no moment with one new and one old.
+        registers = list(struct.pack("<II", *self._profile_register_values(profile)))
+        ids = [self.name2id[name] for name in self._head_motor_names()]
+        for motor_id in ids:
+            self.c.async_write_raw_bytes(
+                motor_id, _PROFILE_ACCELERATION_ADDRESS, registers
+            )
+        for motor_id in ids:
+            # A read is also a queue barrier for the writes before it.
+            observed = self._read_registers(
+                motor_id, _PROFILE_ACCELERATION_ADDRESS, len(registers)
+            )
+            if observed != registers:
+                raise RuntimeError(
+                    f"Head motion profile readback mismatch on motor {motor_id}: "
+                    f"requested={registers}, observed={observed}"
+                )
 
     @staticmethod
     def _profile_register_values(profile: AntennaMotionProfile) -> tuple[int, int]:

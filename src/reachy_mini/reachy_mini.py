@@ -30,6 +30,7 @@ from reachy_mini.io.protocol import (
     FaceTarget,
     GotoTaskRequest,
     HeadMotorGains,
+    MotionProfile,
     SetAntennasCmd,
     SetAutomaticBodyYawCmd,
     SetBodyYawCmd,
@@ -1092,6 +1093,61 @@ class ReachyMini:
             response.raise_for_status()
         except requests.RequestException as exc:
             raise ConnectionError(f"Could not reset head motor gains: {exc}") from exc
+
+    def set_head_motion_profile(
+        self,
+        profile: MotionProfile | Mapping[str, object],
+        *,
+        timeout: float = 5.0,
+    ) -> MotionProfile:
+        """Have the six head motors reach each new goal through a time profile.
+
+        The daemon sends the head a goal each control tick, now and then late.
+        Stiff motors take each goal at once, which shows as a stutter; a
+        profile a little longer than the longest gap between goals carries the
+        head through them at an even pace, the stops just as exact. The profile
+        is written to the motors' volatile XL330 RAM registers: a motor power
+        cycle or a daemon start brings the step (each goal at once) back.
+
+        Args:
+            profile: The profile each new goal of the head is reached with.
+            timeout: HTTP request timeout in seconds.
+
+        Returns:
+            The profile written and verified by the daemon.
+
+        """
+        requested = MotionProfile.model_validate(profile)
+        try:
+            response = requests.post(
+                f"{self._daemon_http_url}/api/motors/head-profile",
+                json=requested.model_dump(mode="json"),
+                timeout=timeout,
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise ConnectionError(
+                f"Could not set the head's motion profile: {exc}"
+            ) from exc
+        return MotionProfile.model_validate(response.json())
+
+    def reset_head_motion_profile(self, *, timeout: float = 5.0) -> None:
+        """Have the six head motors take each new goal at once again.
+
+        Args:
+            timeout: HTTP request timeout in seconds.
+
+        """
+        try:
+            response = requests.delete(
+                f"{self._daemon_http_url}/api/motors/head-profile",
+                timeout=timeout,
+            )
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise ConnectionError(
+                f"Could not reset the head's motion profile: {exc}"
+            ) from exc
 
     def set_target_body_yaw(self, body_yaw: float) -> None:
         """Set the target body yaw.

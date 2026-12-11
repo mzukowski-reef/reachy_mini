@@ -48,6 +48,7 @@ from reachy_mini.io.protocol import (
     LogLineMsg,
     LogStreamErrorMsg,
     MockupSimBackendStatus,
+    MotionProfile,
     MotorControlMode,
     MujocoBackendStatus,
     PlaySoundCmd,
@@ -1359,6 +1360,20 @@ class Backend:
 
         Simulation backends do nothing. The real backend writes the gains of
         its hardware YAML and verifies their readback.
+        """
+
+    def set_head_motion_profile(self, profile: MotionProfile) -> None:
+        """Make the six head motors reach each new goal through `profile`.
+
+        Simulation backends have no motor profiles and do nothing. The real
+        backend overrides this method with register writes and readback
+        verification.
+        """
+
+    def reset_head_motion_profile(self) -> None:
+        """Make the six head motors take each new goal at once again.
+
+        Simulation backends do nothing.
         """
 
     def write_raw_packet(self, packet: bytes) -> bytes:
