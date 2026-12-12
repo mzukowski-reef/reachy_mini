@@ -9,6 +9,7 @@ each type of backend.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -19,7 +20,15 @@ import typing
 from abc import abstractmethod
 from pathlib import Path
 from time import monotonic
-from typing import Annotated, Any, Callable, Dict, Optional, Sequence
+from typing import (
+    Annotated,
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    Optional,
+    Sequence,
+)
 
 import numpy as np
 from numpy.typing import NDArray
@@ -285,6 +294,12 @@ class Backend:
         # cancel arrives between the play task being scheduled and the
         # token being installed.
         self._active_move_token: Optional[_PlaybackCancelToken] = None
+        # While the robot goes to sleep (goto_sleep): the task laying the head
+        # down, the only one whose moves start then, and the time from which a
+        # move still running from before is cut short. See _moves_kept_for_sleep.
+        self._sleep_lock = threading.Lock()
+        self._sleep_task: Optional["asyncio.Task[Any]"] = None
+        self._moves_cut_at: Optional[float] = None
         # upload_id of the standalone audio currently playing via
         # ``play_uploaded_audio``. None when no standalone audio is
         # playing. ``CancelAudioCmd`` only stops if its upload_id
@@ -435,8 +450,15 @@ class Backend:
         return self._active_move_depth > 0
 
     def _try_start_move(self) -> bool:
-        """Attempt to acquire the move guard, returning False if another client already owns it."""
+        """Attempt to acquire the move guard, returning False if another client already owns it.
+
+        While the robot goes to sleep only the sleep's own moves start.
+        """
         if not self._play_move_lock.acquire(blocking=False):
+            return False
+        sleep_task = self._sleep_task
+        if sleep_task is not None and asyncio.current_task() is not sleep_task:
+            self._play_move_lock.release()
             return False
         self._active_move_depth += 1
         return True
@@ -446,6 +468,46 @@ class Backend:
         if self._active_move_depth > 0:
             self._active_move_depth -= 1
         self._play_move_lock.release()
+
+    def _cut_for_sleep(self) -> bool:
+        """Tell whether the move running in this task is to stop now.
+
+        It is when the robot is going to sleep, the move is not the sleep's own
+        and the time it was let run has passed.
+        """
+        cut_at = self._moves_cut_at
+        return (
+            cut_at is not None
+            and time.monotonic() >= cut_at
+            and asyncio.current_task() is not self._sleep_task
+        )
+
+    @contextlib.asynccontextmanager
+    async def _moves_kept_for_sleep(self, wait_s: float) -> AsyncIterator[None]:
+        """Keep the robot's moves for a sleep while the block runs.
+
+        No move but the sleep's own (those of the current task) starts. A move
+        already running is let end, and cut short once `wait_s` has passed; the
+        block starts when none runs. One sleep at a time: another waits for it.
+        """
+        while not self._sleep_lock.acquire(blocking=False):
+            await asyncio.sleep(0.01)
+        try:
+            cut_at = time.monotonic() + wait_s
+            self._sleep_task = asyncio.current_task()
+            self._moves_cut_at = cut_at
+            while self.is_move_running:
+                if time.monotonic() >= cut_at + 1.0:
+                    self.logger.error(
+                        "A move did not stop for the sleep: going to sleep beside it."
+                    )
+                    break
+                await asyncio.sleep(0.01)
+            yield
+        finally:
+            self._sleep_task = None
+            self._moves_cut_at = None
+            self._sleep_lock.release()
 
     def get_status(
         self,
@@ -863,7 +925,12 @@ class Backend:
 
         """
         if not self._try_start_move():
-            self.logger.warning("Ignoring play_move request: another move is running.")
+            reason = (
+                "the robot is going to sleep"
+                if self._sleep_task is not None
+                else "another move is running"
+            )
+            self.logger.warning(f"Ignoring play_move request: {reason}.")
             return
 
         try:
@@ -915,6 +982,9 @@ class Backend:
                 while True:
                     if cancel_token is not None and cancel_token.cancelled:
                         self.logger.info("play_move cancelled, exiting playback loop")
+                        break
+                    if self._cut_for_sleep():
+                        self.logger.info("play_move cut short: the robot goes to sleep")
                         break
                     iteration_started_at = monotonic()
                     t = min(max(iteration_started_at - started_at, 0.0), move.duration)
@@ -1208,6 +1278,11 @@ class Backend:
         if self._media_server is not None:
             self._media_server.clear_incoming_audio()
 
+    # How long a sleep lets a move already running go on before cutting it
+    # short: a goto ends within its duration (the wake-up's and the sleep's own
+    # take up to 2 s); a longer move, such as a dance, is stopped.
+    SLEEP_MOVE_WAIT_S = 3.0
+
     # Basic move definitions
     INIT_HEAD_POSE = np.eye(4)
 
@@ -1270,6 +1345,13 @@ class Backend:
         - If we are far from the sleep position:
             - If we are far from the initial position, we move there first.
             - If we are close to the initial position, we move directly to the sleep position.
+
+        The robot's moves are kept for the sleep (_moves_kept_for_sleep): a move
+        already running ends first, cut short after SLEEP_MOVE_WAIT_S, and no
+        other one starts until the robot rests. Refused as "another move is
+        running" instead, the sleep's gotos used to be skipped, and a daemon
+        stopping with goto_sleep then turned the motors off with the head up,
+        which fell.
         """
         # Stop head wobbling so leftover speech offsets don't fight the
         # sleep pose during the goto. Head tracking is also a primary
@@ -1279,44 +1361,45 @@ class Backend:
         self.set_speech_offsets((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
         self.disable_head_tracking()
 
-        # Magic units
-        _, _, dist_to_sleep_pose = distance_between_poses(
-            self.get_current_head_pose(), self.SLEEP_HEAD_POSE
-        )
-        _, _, dist_to_init_pose = distance_between_poses(
-            self.get_current_head_pose(), self.INIT_HEAD_POSE
-        )
-        sleep_time = 2.0
-
-        # Thresholds found empirically.
-        if dist_to_sleep_pose > 10:
-            if dist_to_init_pose > 30:
-                # Move to the initial position
-                await self.goto_target(
-                    self.INIT_HEAD_POSE,
-                    antennas=self.INIT_ANTENNAS_JOINT_POSITIONS,
-                    duration=1,
-                )
-                await asyncio.sleep(0.2)
-
-            self.play_sound("go_sleep.wav")
-
-            # Move to the sleep position
-            await self.goto_target(
-                self.SLEEP_HEAD_POSE,
-                antennas=self.SLEEP_ANTENNAS_JOINT_POSITIONS,
-                duration=2,
+        async with self._moves_kept_for_sleep(self.SLEEP_MOVE_WAIT_S):
+            # Magic units
+            _, _, dist_to_sleep_pose = distance_between_poses(
+                self.get_current_head_pose(), self.SLEEP_HEAD_POSE
             )
-        else:
-            # The sound doesn't play fully if we don't wait enough
-            self.play_sound("go_sleep.wav")
-            sleep_time += 3
+            _, _, dist_to_init_pose = distance_between_poses(
+                self.get_current_head_pose(), self.INIT_HEAD_POSE
+            )
+            sleep_time = 2.0
 
-        self._last_head_pose = self.SLEEP_HEAD_POSE
-        await asyncio.sleep(sleep_time)
+            # Thresholds found empirically.
+            if dist_to_sleep_pose > 10:
+                if dist_to_init_pose > 30:
+                    # Move to the initial position
+                    await self.goto_target(
+                        self.INIT_HEAD_POSE,
+                        antennas=self.INIT_ANTENNAS_JOINT_POSITIONS,
+                        duration=1,
+                    )
+                    await asyncio.sleep(0.2)
 
-        # Rest limp at the sleep pose, like a fresh boot.
-        self.set_motor_control_mode(MotorControlMode.Disabled)
+                self.play_sound("go_sleep.wav")
+
+                # Move to the sleep position
+                await self.goto_target(
+                    self.SLEEP_HEAD_POSE,
+                    antennas=self.SLEEP_ANTENNAS_JOINT_POSITIONS,
+                    duration=2,
+                )
+            else:
+                # The sound doesn't play fully if we don't wait enough
+                self.play_sound("go_sleep.wav")
+                sleep_time += 3
+
+            self._last_head_pose = self.SLEEP_HEAD_POSE
+            await asyncio.sleep(sleep_time)
+
+            # Rest limp at the sleep pose, like a fresh boot.
+            self.set_motor_control_mode(MotorControlMode.Disabled)
 
     # Motor control modes
     @abstractmethod
